@@ -279,15 +279,25 @@ def session_secret() -> str:
         return str(stored)
 
     secret = secrets.token_urlsafe(48)
+    log.info("세션 서명 키를 새로 만들어 DB에 저장했습니다")
+    return str(set_setting_if_absent("flask_secret_key", secret))
+
+
+def set_setting_if_absent(key: str, value: Any) -> Any:
+    """없을 때만 넣고, **DB에 실제로 남은 값**을 돌려준다.
+
+    생성형 비밀(암호화 키·세션 서명 키)에 쓴다. 덮어쓰는 set_setting으로 넣으면
+    동시에 처음 쓰는 두 쪽이 서로 다른 키를 만들어 나중 쪽이 앞 쪽을 덮는다 —
+    앞 쪽 키로 암호화한 비밀번호는 그 순간부터 영영 열리지 않는다.
+    """
     with pool().connection() as conn:
-        # 서버가 둘 이상 떠 있어도 먼저 넣은 쪽 값을 함께 쓰도록 DO NOTHING.
         conn.execute(
             "insert into settings (key, value, updated_at)"
-            " values ('flask_secret_key', %s, %s) on conflict (key) do nothing",
-            (Json(secret), _now()),
+            " values (%s, %s, %s) on conflict (key) do nothing",
+            (key, Json(value), _now()),
         )
-    log.info("세션 서명 키를 새로 만들어 DB에 저장했습니다")
-    return str(get_setting("flask_secret_key") or secret)
+    stored = get_setting(key)
+    return value if stored is None else stored
 
 
 # 운영 상태값 — 예전 state.json의 `_config_error_signature`·`_global_fail_count`.

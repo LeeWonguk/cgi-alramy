@@ -2272,5 +2272,22 @@ class TestSmallAuthHoles(TestCheckNowIsOwnerOnly):
         there = self.client.get(f"/{deep}etc%2Fpasswd")
         missing = self.client.get(f"/{deep}etc%2Fno-such-file-here")
         self.assertEqual(there.status_code, missing.status_code)
+
+
+
+class TestGeneratedSecretsAreNotOverwritten(DbCase):
+    """회귀: 키를 처음 만들 때 덮어쓰기로 넣어, 동시에 만든 두 키 중 하나가 사라졌다.
+
+    사라진 키로 암호화한 CGV 비밀번호는 그 순간부터 영영 열리지 않는다.
+    """
+
+    def test_the_first_value_wins(self):
+        with store.pool().connection() as conn:
+            conn.execute("delete from settings where key = 'selftest_secret'")
+        self.assertEqual(store.set_setting_if_absent("selftest_secret", "A"), "A")
+        self.assertEqual(store.set_setting_if_absent("selftest_secret", "B"), "A")
+        self.assertEqual(store.get_setting("selftest_secret"), "A")
+
+
 if __name__ == "__main__":
     unittest.main()

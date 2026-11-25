@@ -75,10 +75,13 @@ services:
     depends_on:
       - app
     ports:
-      - "80:80"
+      # 기본은 이 컴퓨터에서만 연다. 로그인 키를 채우기 전에 0.0.0.0으로 열면
+      # 같은 망의 누구나 개발모드 로컬 로그인으로 들어올 수 있다(첫 계정은 소유자).
+      # 외부에 열 때는 "80:80"으로 바꾸고 .env의 로그인 키·DEV_LOGIN=0을 확인하세요.
+      - "127.0.0.1:80:80"
       # HTTPS를 켜려면 nginx/conf.d/default.conf의 443 블록 주석을 풀고
       # 인증서를 nginx/certs/ 아래에 fullchain.pem, privkey.pem으로 두세요.
-      - "443:443"
+      - "127.0.0.1:443:443"
     volumes:
       - ./nginx/conf.d:/etc/nginx/conf.d:ro
       - ./nginx/certs:/etc/nginx/certs:ro

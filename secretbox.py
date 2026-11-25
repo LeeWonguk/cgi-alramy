@@ -61,13 +61,15 @@ def _key() -> bytes:
     if stored:
         return str(stored).encode("ascii")
 
-    key = generate_key()
-    store.set_setting(SETTING_KEY, key)
+    # **덮어쓰지 않는다.** 동시에 처음 쓰는 쪽이 둘이면(서버와 CLI, 두 사용자의
+    # 동시 저장) 각자 키를 만드는데, 덮어쓰면 앞 쪽 키로 암호화한 비밀번호가
+    # 영영 열리지 않는다. 먼저 넣은 값을 모두가 쓰게 한다.
+    key = store.set_setting_if_absent(SETTING_KEY, generate_key())
     log.warning(
-        "%s가 .env에 없어 암호화 키를 새로 만들어 DB에 저장했습니다. "
-        "운영에서는 .env에 %s를 두는 편이 안전합니다.", ENV_KEY, ENV_KEY)
-    # 경합으로 다른 프로세스가 먼저 넣었을 수 있으니 저장된 값을 다시 읽는다.
-    return str(store.get_setting(SETTING_KEY) or key).encode("ascii")
+        "%s가 .env에 없어 DB에 둔 암호화 키를 씁니다. 운영에서는 .env에 %s를 "
+        "두는 편이 안전합니다 — 키와 암호문이 같은 DB에 있으면 DB 하나만 새도 "
+        "비밀번호가 풀립니다.", ENV_KEY, ENV_KEY)
+    return str(key).encode("ascii")
 
 
 def _fernet() -> Fernet:
