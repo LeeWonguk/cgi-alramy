@@ -439,12 +439,13 @@ def try_auto_book(session, watch: dict, row: dict, parsed_seats: list[dict],
 
     watch_id = watch["id"]
     showtime_key = seats_mod.showtime_key(row)
+    ident = _hold_identity(watch, showtime_key, site_nm)
     # 이미 유효한 선점이 있으면 다시 잡지 않는다. 이 감시가 잡은 것뿐 아니라
     # **같은 회차를 보는 다른 감시가 잡은 것도** 막아야 한다 — 열만 다르게 건
     # 감시 둘이 같은 회차에서 각각 선점하면 한 사람이 두 번 결제하게 된다.
-    if not dry_run and store.active_hold(
+    if not dry_run and (_recently_held(ident) or store.active_hold(
             watch_id, owner_id=watch.get("owner_id"), showtime_key=showtime_key,
-            scn_ymd=watch["scn_ymd"], site_nm=site_nm):
+            scn_ymd=watch["scn_ymd"], site_nm=site_nm)):
         return {"action": "skip", "reason": "already held"}
 
     party = max(1, int(watch.get("party_size") or 1))
@@ -460,11 +461,15 @@ def try_auto_book(session, watch: dict, row: dict, parsed_seats: list[dict],
     if dry_run:
         return {"action": "held", "dry_run": True, "seats": labels}
 
-    attempt_id = store.create_booking_attempt(
-        seat_watch_id=watch_id, owner_id=watch.get("owner_id"),
-        showtime_key=showtime_key, mov_nm=mov_nm, site_nm=site_nm,
-        scn_ymd=watch["scn_ymd"], start_hhmm=start_hhmm,
-        seat_labels=labels, seat_loc_nos=loc_nos)
+    try:
+        attempt_id = store.create_booking_attempt(
+            seat_watch_id=watch_id, owner_id=watch.get("owner_id"),
+            showtime_key=showtime_key, mov_nm=mov_nm, site_nm=site_nm,
+            scn_ymd=watch["scn_ymd"], start_hhmm=start_hhmm,
+            seat_labels=labels, seat_loc_nos=loc_nos)
+    except store.AlreadyHeld:
+        # 위의 확인과 기록 사이에 다른 프로세스가 먼저 잡았다.
+        return {"action": "skip", "reason": "already held"}
     # 사이클이 도는 동안 사용자가 이 감시를 지웠다. 그러면 이 좌석을 원하지
     # 않는다는 뜻이므로 **잡지 않는다** — 잡으면 자동 결제까지 이어진다.
     if attempt_id is None:
@@ -502,21 +507,38 @@ def try_auto_book(session, watch: dict, row: dict, parsed_seats: list[dict],
     final = list(result.get("seat_labels") or labels)
 
     if result.get("ok"):
-        # 선점이 됐으면 이어서 결제를 요청한다. **결제가 실패해도 선점은 유효하다**
-        # — 여기서 held를 되돌리면 사람이 손으로 마칠 수 있는 예매까지 잃는다.
-        pay = _try_pay(session, watch, ctx, pay_fn) if watch.get("auto_pay") else {}
-        store.finish_booking_attempt(
-            attempt_id, "held", mov_atkt_no=result.get("mov_atkt_no"),
-            amount=pay.get("amount") or result.get("amount"), seat_labels=final,
-            hold_expires_at=result.get("hold_expires_at"),
-            pay_method=pay.get("method"), pay_url=pay.get("pay_url"),
-            pay_expires_at=pay.get("pay_expires_at"),
-            pay_error=pay.get("error") or None,
-            # API 결제만 준다. 승인은 됐는데 예매가 안 된 건을 사후에 조회할
-            # 유일한 열쇠다 — 안 남겨 뒀다가 한 번 겪었다(2026-09-07).
-            paym_no=pay.get("paym_no"))
-        # 선점에 성공하면 그 감시는 꺼서 중복 선점을 막는다.
-        store.set_seat_watch(watch_id, enabled=False)
+        # **결제보다 기록이 먼저다.** 결제창을 띄운 뒤에 DB 쓰기가 실패하면 시도는
+        # pending, 감시는 켜진 채 남아 다음 사이클이 같은 회차를 또 잡고 또 결제를
+        # 요청한다. 선점됨을 확정하고 감시를 끈 다음에 결제로 간다.
+        recorded = _settle_attempt(
+            attempt_id, watch, row, ident, "held",
+            mov_atkt_no=result.get("mov_atkt_no"), amount=result.get("amount"),
+            seat_labels=final, hold_expires_at=result.get("hold_expires_at"))
+        pay: dict = {}
+        if watch.get("auto_pay"):
+            if recorded:
+                # 결제가 실패해도 선점은 유효하다 — held를 되돌리면 사람이 손으로
+                # 마칠 수 있는 예매까지 잃는다.
+                pay = _try_pay(session, watch, ctx, pay_fn)
+            else:
+                pay = {"error": "선점은 됐지만 기록에 실패해 자동 결제를 건너뛰었습니다"
+                                " — CGV 앱에서 직접 결제하세요"}
+        if pay and recorded:
+            try:
+                store.finish_booking_attempt(
+                    attempt_id, "held", mov_atkt_no=result.get("mov_atkt_no"),
+                    amount=pay.get("amount") or result.get("amount"),
+                    seat_labels=final,
+                    hold_expires_at=result.get("hold_expires_at"),
+                    pay_method=pay.get("method"), pay_url=pay.get("pay_url"),
+                    pay_expires_at=pay.get("pay_expires_at"),
+                    pay_error=pay.get("error") or None,
+                    # API 결제만 준다. 승인은 됐는데 예매가 안 된 건을 사후에
+                    # 조회할 유일한 열쇠다 — 안 남겨 뒀다가 한 번 겪었다(2026-09-07).
+                    paym_no=pay.get("paym_no"))
+            except Exception:  # noqa: BLE001 - 결제 결과는 알림으로도 간다
+                log.exception("결제 결과를 이력에 남기지 못했습니다 (시도 %s)",
+                              attempt_id)
         # 미리 진행해 둔 탭은 흐름 깊숙이 남아 더 못 쓴다 — 정리해 다음 패스가
         # 처음부터 세우게 한다. **결제로 떼어낸 탭은 건드리지 않는다.**
         release_after_hold(session, ctx)
@@ -528,11 +550,85 @@ def try_auto_book(session, watch: dict, row: dict, parsed_seats: list[dict],
                 "pay_expires_at": pay.get("pay_expires_at"),
                 "pay_error": pay.get("error") or None}
 
+    if result.get("uncertain"):
+        # 요청은 나갔는데 결과를 모른다 — CGV에서는 잡혔을 수 있다. 실패로 적고
+        # 넘어가면 다음 회차·다음 사이클이 또 잡아 두 번 결제하게 된다. 잡힌 것과
+        # 똑같이 감시를 끄고, 사람이 CGV 예매 내역을 확인하게 한다.
+        error = result.get("error") or "선점 결과를 확인하지 못했습니다"
+        _settle_attempt(attempt_id, watch, row, ident, "unknown",
+                        seat_labels=final, error=error)
+        release_after_hold(session, ctx)
+        return {"action": "unknown", "error": error,
+                "attempt_id": attempt_id, "seats": final}
+
     store.finish_booking_attempt(attempt_id, "failed", seat_labels=final,
                                  error=result.get("error") or "선점 실패")
     release_after_hold(session, ctx)
     return {"action": "failed", "error": result.get("error"),
             "attempt_id": attempt_id, "seats": final}
+
+
+# 선점(또는 결과를 모르는 선점)을 DB에 남기지 못했을 때 프로세스 안에서라도
+# 기억해 두는 시간. DB가 잠깐 죽은 사이에 잡은 회차를 다음 사이클이 또 잡지 않게
+# 하는 마지막 그물이다 — 평소에는 DB(active_hold)가 이 일을 한다.
+RECENT_HOLD_SECONDS = 30 * 60
+_recent_holds: dict[tuple, float] = {}
+
+
+def _hold_identity(watch: dict, showtime_key: str, site_nm: str) -> tuple:
+    return (watch.get("owner_id"), site_nm, watch.get("scn_ymd"), showtime_key)
+
+
+def _recently_held(ident: tuple) -> bool:
+    deadline = _recent_holds.get(ident)
+    if deadline is None:
+        return False
+    if time.monotonic() >= deadline:
+        _recent_holds.pop(ident, None)
+        return False
+    return True
+
+
+def _settle_attempt(attempt_id: int, watch: dict, row: dict, ident: tuple,
+                    status: str, **fields) -> bool:
+    """잡혔거나(held) 잡혔을 수 있는(unknown) 시도를 확정하고 감시를 끈다.
+
+    끄는 건 이 감시만이 아니다. 같은 회차를 보는 형제 감시(열만 다르게 건 것)도
+    함께 끈다 — active_hold는 선점이 만료되면 풀리므로, 사용자가 결제를 마친
+    뒤에도 형제 감시가 그 회차에서 또 선점·결제를 요청한다.
+
+    반환: 시도를 DB에 확정했는지. 못 했으면 프로세스 안에 기억해 두고 False —
+    호출자는 결제로 넘어가지 않는다.
+    """
+    recorded = True
+    try:
+        store.finish_booking_attempt(attempt_id, status, **fields)
+    except Exception:  # noqa: BLE001 - 아래 그물로 넘긴다
+        log.exception("선점 시도 %s를 %s로 남기지 못했습니다", attempt_id, status)
+        recorded = False
+    try:
+        store.set_seat_watch(watch["id"], enabled=False)
+        for sib in store.sibling_seat_watches(watch):
+            if not sib.get("auto_book") or not _watch_targets_row(sib, row):
+                continue
+            store.set_seat_watch(sib["id"], enabled=False)
+            log.info("같은 회차를 보던 좌석 감시 %s도 껐습니다 (감시 %s가 선점)",
+                     sib["id"], watch["id"])
+    except Exception:  # noqa: BLE001
+        log.exception("선점 뒤 감시를 끄지 못했습니다 (감시 %s)", watch.get("id"))
+        recorded = False
+    if not recorded:
+        _recent_holds[ident] = time.monotonic() + RECENT_HOLD_SECONDS
+    return recorded
+
+
+def _watch_targets_row(w: dict, row: dict) -> bool:
+    """감시 w가 이 회차를 볼 감시인지 — 상영관 필터와 시각 지정을 함께 본다."""
+    rows = seats_mod.rows_to_check(w, [row])
+    return bool(seats_mod.select_showtimes(
+        rows, scn_time=w.get("scn_time") or "",
+        scn_time_from=w.get("scn_time_from") or "",
+        scn_time_to=w.get("scn_time_to") or ""))
 
 
 def _try_pay(session, watch: dict, ctx: dict, pay_fn=None) -> dict:
@@ -1172,8 +1268,18 @@ def advance_pending(session, *, budget_ms: float) -> dict:
     deadline = time.monotonic() + budget_ms / 1000
     out = {"advanced": 0, "reset": 0, "stale": 0, "ready": 0, "skipped": 0}
     for owner, wanted in list(_advance_wanted.items()):
-        if not wanted or time.monotonic() >= deadline:
+        if time.monotonic() >= deadline:
             break
+        # 빈 등록(회차가 전부 매진 등)은 건너뛴다 — 여기서 멈추면 뒤의 소유자들이
+        # 한 번도 진행되지 않는다.
+        if not wanted:
+            continue
+        # **공간을 새로 만들지 않는다.** 없는 공간을 만들려면 홈 방문(최대 수십 초)
+        # 과 다른 소유자 공간의 축출이 따라온다. 좌석 사이클이 열어 둔 공간만 쓴다.
+        has_space = getattr(session, "has_space", None)
+        if has_space is not None and not has_space(owner):
+            out["skipped"] += len(wanted)
+            continue
         try:
             session.use(owner)
         except Exception:  # noqa: BLE001 - 공간을 못 열면 이 소유자는 건너뛴다
@@ -2649,6 +2755,9 @@ def hold_block(session, ctx: dict) -> dict:
         # 없고, 실패해도 선점에는 영향이 없어야 한다.
         if SEAT_HOLD_URL_MARK not in r.url:
             return
+        # 생김새를 못 읽어도 '나갔다'는 사실은 남긴다 — 결과를 모를 때 실패로
+        # 적을지(안 나감) 미확인으로 적을지(나감)를 이것이 가른다.
+        captured["sent"] = True
         try:
             captured.setdefault("request", {
                 "url": r.url, "method": r.method,
@@ -2827,7 +2936,10 @@ def hold_block(session, ctx: dict) -> dict:
                       captured["payment_url"])
             detail += " · 결제 계열 요청이 감지됐습니다 — CGV 예매 내역을 확인하세요"
         return {"ok": False, "error": f"UI 구동 실패: {exc}{detail}",
-                "seat_labels": chosen}
+                "seat_labels": chosen,
+                # 선점 요청이 이미 나갔다면 잡혔는지 모른다 — 실패로 적으면
+                # 감시가 살아 같은 회차를 또 잡는다.
+                "uncertain": _hold_outcome_unknown(captured)}
     finally:
         # 하나씩 따로 뗀다. 한 묶음으로 두면 앞엣것이 터졌을 때 뒤엣것이 남는데,
         # 이 페이지는 미리 띄워 둔 상주 탭이라 선점할 때마다 리스너가 쌓인다.
@@ -2863,7 +2975,10 @@ def hold_block(session, ctx: dict) -> dict:
         return {"ok": False, "error":
                 "결제 계열 요청이 감지돼 중단했습니다 — CGV 예매 내역을 직접 "
                 "확인하세요. 화면 구성이 바뀐 것일 수 있으니 자동 예매를 "
-                "잠시 꺼 두는 편이 안전합니다.", "seat_labels": chosen}
+                "잠시 꺼 두는 편이 안전합니다.", "seat_labels": chosen,
+                # 결제까지 나갔을 수 있으니 결과를 모르는 것으로 다룬다 — 감시를
+                # 끄고 사람에게 넘긴다.
+                "uncertain": True}
 
     # 관문이 요청을 끊었다면 선점은 일어나지 않았다. 화면이 의도한 회차가 아니라는
     # 뜻이므로 사람이 봐야 한다 — 조용히 "선점 실패"로 뭉개지 않는다.
@@ -2886,8 +3001,34 @@ def hold_block(session, ctx: dict) -> dict:
         }
     shot = _save_screenshot(page, ctx)
     detail = f" (화면: {shot})" if shot else ""
-    return {"ok": False, "error": f"선점 응답을 확인하지 못했습니다{detail}",
+    if _hold_outcome_unknown(captured):
+        return {"ok": False, "seat_labels": chosen, "uncertain": True,
+                "error": f"선점 요청은 나갔지만 결과를 확인하지 못했습니다{detail}"}
+    if not captured.get("sent"):
+        return {"ok": False, "seat_labels": chosen,
+                "error": f"선점 요청이 나가지 않았습니다{detail}"}
+    return {"ok": False, "error": f"선점이 거절됐습니다{detail}"
+            + (f" — {data.get('resultMessage')}" if data.get("resultMessage") else ""),
             "seat_labels": chosen}
+
+
+def _hold_outcome_unknown(captured: dict) -> bool:
+    """선점 요청이 CGV에 닿았는데 결과를 모르는지.
+
+    나가지 않았거나(sent 없음) 관문이 끊었으면(blocked) 확실히 안 잡혔다.
+    응답 본문이 왔고 실패 코드면 확실히 거절됐다. **그 밖은 모른다** — 응답이
+    늦었거나, 본문을 못 읽었거나, 응답을 기다리다 드라이버가 끊겼다.
+    """
+    if not captured.get("sent") or captured.get("blocked"):
+        return False
+    body = captured.get("body")
+    if not isinstance(body, dict):
+        return True
+    data = body.get("data")
+    if not isinstance(data, dict) or "resultCode" not in data:
+        return True
+    # 성공 코드인데 여기로 왔다면(도중 예외) 잡힌 것이다 — 역시 사람이 봐야 한다.
+    return data.get("resultCode") in ("0", 0)
 
 
 # ── API 직접 선점 (hold_mode = 'api') ───────────────────────────────────────
@@ -2995,16 +3136,26 @@ def hold_api(session, ctx: dict) -> dict:
         out = session.post_json(EP_SEAT_HOLD, body)
     except Exception as exc:  # noqa: BLE001 - 401·429·드라이버 오류 모두
         log.warning("API 선점 요청 실패: %s", exc)
+        # 예산 초과는 보내기 전에, 401·429는 응답을 받고 난다 — 확실히 안 잡혔다.
+        # 그 밖(드라이버 끊김 등)은 요청이 CGV에 닿았는지 모른다.
+        import watch as _watch
+        definite = isinstance(exc, (_watch.RateLimited, _watch.Throttled,
+                                    _watch.AuthRequired))
         return {"ok": False, "seat_labels": chosen_labels,
-                "error": f"API 선점 요청 실패: {exc}"}
+                "uncertain": not definite,
+                "error": (f"API 선점 요청 실패: {exc}" if definite else
+                          f"선점 요청은 나갔지만 결과를 확인하지 못했습니다: {exc}")}
     finally:
         steps.mark("선점")
         log.info("자동 예매 소요(API) — %s", steps.summary())
 
     payload = out.get("body")
     if not isinstance(payload, dict):
+        status = out.get("status") or 0
         return {"ok": False, "seat_labels": chosen_labels,
-                "error": f"선점 응답을 읽지 못했습니다 (HTTP {out.get('status')}): "
+                # 2xx인데 본문을 못 읽었으면 잡혔는지 모른다.
+                "uncertain": 200 <= int(status) < 300,
+                "error": f"선점 응답을 읽지 못했습니다 (HTTP {status}): "
                          f"{(out.get('text') or '')[:120]}"}
     data = payload.get("data") or {}
     if isinstance(data, dict) and data.get("resultCode") in ("0", 0):

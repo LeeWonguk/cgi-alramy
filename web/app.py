@@ -763,7 +763,8 @@ def register_api(app: Flask) -> None:
         owner_id = me()["id"]
         try:
             ok = parts(app)["worker"].run(
-                lambda s: __import__("cgv_login").login_now(owner_id, s),
+                lambda s: __import__("cgv_login").relogin_after_account_change(
+                    owner_id, s),
                 label="cgv-login", timeout=LOGIN_TIMEOUT)
         except Exception as exc:  # noqa: BLE001 - 브라우저 기동 실패 등
             log.warning("CGV 로그인 확인 실패: %s", exc)
@@ -774,7 +775,15 @@ def register_api(app: Flask) -> None:
     @app.delete("/api/cgv-account")
     def delete_cgv_account():
         """저장된 CGV 계정을 지운다 (좌석 감시는 로그인이 없으면 확인되지 않는다)."""
-        store.delete_cgv_account(me()["id"])
+        owner_id = me()["id"]
+        store.delete_cgv_account(owner_id)
+        # 살아 있는 공간에는 지운 계정의 로그인이 남아 있다 — 그대로 두면 30분
+        # 재활용 전까지 그 계정으로 좌석을 보고 선점한다. 기다리지 않는다.
+        try:
+            parts(app)["worker"].submit(lambda s: s.drop_space(owner_id),
+                                        label="cgv-forget")
+        except Exception as exc:  # noqa: BLE001 - 워커가 없거나 종료 중
+            log.debug("CGV 공간 정리를 넣지 못했습니다: %s", exc)
         return jsonify({"deleted": True})
 
     # ── 좌석 감시 (Phase 1) ──

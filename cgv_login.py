@@ -30,6 +30,18 @@ from watch import CgvSession, LoginError
 log = logging.getLogger("cgv-watch.cgv-login")
 
 
+def _enter(session: CgvSession, owner_id: int) -> None:
+    """그 소유자의 공간으로 들어간다. **호출자의 규율에 맡기지 않는다.**
+
+    웹의 '계정 저장'처럼 use()를 건너뛰고 들어온 경로가 실제로 있었다 — 그러면
+    마지막으로 쓰던 남의 공간에 이 사람으로 로그인해, 그 사람의 쿠키를 지우고
+    공간의 주인 표시까지 바꿔 놓는다.
+    """
+    use = getattr(session, "use", None)
+    if use is not None:
+        use(owner_id)
+
+
 def _detach(session: CgvSession, owner_id: int) -> None:
     """이 공간에 다른 계정의 쿠키가 얹혀 있으면 비운다.
 
@@ -57,6 +69,7 @@ def ensure_logged_in(owner_id: int, session: CgvSession) -> bool:
     **이 소유자로** 이미 로그인돼 있으면 아무것도 하지 않고, 다른 소유자로
     로그인돼 있으면 그 쿠키를 비운 뒤 처음부터 진행한다.
     """
+    _enter(session, owner_id)
     if session.logged_in_as(owner_id):
         return True
     _detach(session, owner_id)
@@ -120,6 +133,7 @@ def recover_session(owner_id: int, session: CgvSession) -> bool:
     그 토큰을 이 소유자의 행에 저장해 버리면, 두 계정이 DB에서 뒤엉켜 되돌리기
     어려워진다 — 그럴 땐 refresh를 건너뛰고 처음부터 로그인한다.
     """
+    _enter(session, owner_id)
     if session.logged_in_owner not in (None, owner_id):
         log.info("owner %s: 다른 계정(owner %s)의 세션이라 refresh 없이 "
                  "다시 로그인합니다", owner_id, session.logged_in_owner)
@@ -150,6 +164,7 @@ def login_now(owner_id: int, session: CgvSession) -> bool:
     password = store.cgv_password(owner_id)
     if account is None or password is None:
         return False
+    _enter(session, owner_id)
     session.clear_session_cookies()
     try:
         fresh = session.login_cgv(account["cgv_user_id"], password)
@@ -160,3 +175,23 @@ def login_now(owner_id: int, session: CgvSession) -> bool:
     session.mark_logged_in(owner_id)
     store.set_cgv_tokens(owner_id, fresh)
     return True
+
+
+def relogin_after_account_change(owner_id: int, session: CgvSession) -> bool:
+    """CGV 계정을 새로 저장했을 때 — 그 소유자의 공간을 버리고 새로 로그인한다.
+
+    공간을 그대로 두면 옛 계정의 쿠키와 '이 소유자로 로그인됨' 표시가 남아,
+    ensure_logged_in이 그대로 통과시킨다. 아이디를 바꿨다면 30분 재활용 전까지
+    **좌석 조회와 자동 선점이 옛 계정으로 나간다.**
+
+    결제창이 떠 있는 공간은 버리지 않고 로그인도 미룬다 — 쿠키를 갈면 그 결제의
+    승인이 CGV까지 가지 않을 수 있다. 결제 시한이 지나 재활용되면 새 계정으로 붙는다.
+    """
+    drop = getattr(session, "drop_space", None)
+    has = getattr(session, "has_space", None)
+    if drop is not None and not drop(owner_id) and has is not None \
+            and has(owner_id):
+        log.warning("owner %s: 결제창이 떠 있어 새 CGV 계정 로그인을 미룹니다",
+                    owner_id)
+        return False
+    return login_now(owner_id, session)

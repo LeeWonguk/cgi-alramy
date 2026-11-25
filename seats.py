@@ -1251,6 +1251,18 @@ def _check_one_seat_watch(session, catalog, w, webhook, webhook_kind,
                     f"{', '.join(outcome.get('seats') or [])}\n"
                     f"사유: {outcome.get('error') or '알 수 없음'}\n"
                     f"직접 예매를 진행해 주세요."})
+            elif act == "unknown":
+                # 잡혔을 수도 있다 — 감시는 꺼졌고, 남은 회차로 넘어가면 두 번
+                # 잡을 수 있으므로 여기서 멈춘다.
+                alerts.append({"kind": "book_unknown", "body":
+                    f"❓ *자동 예매 결과 미확인*\n*{mov_nm}* · CGV {site_nm}\n"
+                    f"{watch.fmt_date(w['scn_ymd'])} "
+                    f"{watch.fmt_time(start_hhmm)} · "
+                    f"{', '.join(outcome.get('seats') or [])}\n"
+                    f"사유: {outcome.get('error') or '알 수 없음'}\n"
+                    f"선점 요청은 나갔지만 결과를 확인하지 못했습니다. "
+                    f"*CGV 앱의 예매 내역을 확인하세요.* 이 감시는 껐습니다."})
+                break
             elif act == "skip":
                 pass  # 이미 선점됨/자동예매 꺼짐 — 조용히
             else:  # no_seats 등 — 자리 알림으로 대체

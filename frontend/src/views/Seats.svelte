@@ -654,6 +654,8 @@
                 {/if}
               {:else if b.status === 'failed'}
                 <span class="badge warn" title={b.last_error}>실패</span>
+              {:else if b.status === 'unknown'}
+                <span class="badge warn" title={b.last_error}>결과 미확인 — CGV 예매 내역 확인</span>
               {:else if b.status === 'expired'}
                 <span class="badge">만료</span>
               {:else}

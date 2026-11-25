@@ -1994,5 +1994,256 @@ class TestHealthIsReachableWithoutLogin(DbCase):
         self.assertEqual(set(self.client.get("/api/health").get_json()), {"ok"})
 
 
+
+class TestHoldOutcomeIsNeverForgotten(DbCase):
+    """회귀: 잡혔을 수 있는 선점을 '없던 일'로 보면 같은 회차를 또 잡고 또 결제한다.
+
+    세 경로가 있었다. 응답을 못 받은 선점이 '실패'로 적히고 감시가 살아 있었다.
+    도중에 죽어 pending으로 남은 시도는 active_hold가 보지 않았다. 결제창을 띄운
+    뒤에 DB 기록이 실패하면 시도는 pending, 감시는 켜진 채 남았다.
+    """
+
+    _seats = staticmethod(TestAutoBookOrchestration._seats)
+    _row = TestAutoBookOrchestration._row
+
+    def _watch(self, uid, **kw):
+        return store.add_seat_watch(uid, "오디세이", "용산", "20260825", **kw)
+
+    def _book(self, w, hold_fn, **kw):
+        import booking
+        return booking.try_auto_book(
+            None, w, self._row(), self._seats(set(range(1, 9))),
+            mov_nm="오디세이", site_nm="용산", hold_fn=hold_fn, **kw)
+
+    def must_not_run(self, *_a, **_k):
+        self.fail("잡혔을 수 있는 회차에 선점이 또 나갔습니다")
+
+    def test_an_unanswered_hold_disables_the_watch_and_blocks_retries(self):
+        uid = self.make_user("owner")["id"]
+        w = self._watch(uid, auto_book=True, party_size=2)
+        out = self._book(w, lambda s, c: {
+            "ok": False, "uncertain": True,
+            "error": "선점 요청은 나갔지만 결과를 확인하지 못했습니다"})
+        self.assertEqual(out["action"], "unknown")
+        self.assertEqual(store.booking_attempts(owner_id=uid)[0]["status"], "unknown")
+        self.assertFalse(store.seat_watch(w["id"])["enabled"],
+                         "결과를 모르는데 감시가 살아 있다")
+        # 감시를 다시 켜도 30분 안에는 같은 회차를 잡지 않는다.
+        store.set_seat_watch(w["id"], enabled=True)
+        again = self._book(store.seat_watch(w["id"]), self.must_not_run)
+        self.assertEqual(again["reason"], "already held")
+
+    def test_a_definite_failure_still_leaves_the_watch_running(self):
+        uid = self.make_user("owner")["id"]
+        w = self._watch(uid, auto_book=True, party_size=2)
+        out = self._book(w, lambda s, c: {"ok": False, "error": "선점이 거절됐습니다"})
+        self.assertEqual(out["action"], "failed")
+        self.assertTrue(store.seat_watch(w["id"])["enabled"])
+
+    def test_a_recent_pending_attempt_counts_as_live(self):
+        """프로세스가 선점 직후 죽으면 pending으로 남는다 — 잡혔을 수 있다."""
+        uid = self.make_user("owner")["id"]
+        w = self._watch(uid, auto_book=True, party_size=2)
+        store.create_booking_attempt(
+            seat_watch_id=w["id"], owner_id=uid, showtime_key="001|5",
+            mov_nm="오디세이", site_nm="용산", scn_ymd="20260825",
+            start_hhmm="22:10", seat_labels=["A4", "A5"], seat_loc_nos=[])
+        self.assertEqual(self._book(w, self.must_not_run)["reason"], "already held")
+
+    def test_an_old_pending_attempt_does_not_block_forever(self):
+        uid = self.make_user("owner")["id"]
+        w = self._watch(uid, auto_book=True, party_size=2)
+        aid = store.create_booking_attempt(
+            seat_watch_id=w["id"], owner_id=uid, showtime_key="001|5",
+            mov_nm="오디세이", site_nm="용산", scn_ymd="20260825",
+            start_hhmm="22:10", seat_labels=[], seat_loc_nos=[])
+        with store.pool().connection() as conn:
+            conn.execute("update booking_attempts set created_at = now() - "
+                         "interval '2 hours' where id = %s", (aid,))
+        out = self._book(w, lambda s, c: {"ok": True, "mov_atkt_no": "P1"})
+        self.assertEqual(out["action"], "held")
+
+    def test_create_refuses_a_second_live_attempt_atomically(self):
+        """확인과 기록 사이에 다른 프로세스가 끼어들어도 두 번째는 막힌다."""
+        uid = self.make_user("owner")["id"]
+        w = self._watch(uid, auto_book=True)
+        args = dict(seat_watch_id=w["id"], owner_id=uid, showtime_key="001|5",
+                    mov_nm="오디세이", site_nm="용산", scn_ymd="20260825",
+                    start_hhmm="22:10", seat_labels=[], seat_loc_nos=[])
+        store.create_booking_attempt(**args)
+        with self.assertRaises(store.AlreadyHeld):
+            store.create_booking_attempt(**{**args, "seat_watch_id": None})
+
+    def test_a_hold_turns_off_sibling_watches_on_the_same_showtime(self):
+        """선점은 만료돼도 결제는 끝났을 수 있다 — 형제 감시가 또 잡으면 이중 구매다."""
+        uid = self.make_user("owner")["id"]
+        first = self._watch(uid, auto_book=True, party_size=2, rows=["A"])
+        same = self._watch(uid, auto_book=True, party_size=2, rows=["B"])
+        other_time = self._watch(uid, auto_book=True, party_size=2,
+                                 scn_time="10:00")
+        alert_only = self._watch(uid, rows=["C"])
+        out = self._book(first, lambda s, c: {"ok": True, "mov_atkt_no": "P1"})
+        self.assertEqual(out["action"], "held")
+        self.assertFalse(store.seat_watch(same["id"])["enabled"],
+                         "같은 회차를 보는 형제 감시가 살아 있다")
+        self.assertTrue(store.seat_watch(other_time["id"])["enabled"],
+                        "다른 회차를 보는 감시까지 껐다")
+        self.assertTrue(store.seat_watch(alert_only["id"])["enabled"],
+                        "자동 예매가 없는 감시는 알림만 보내므로 끌 이유가 없다")
+
+    def test_payment_waits_for_the_hold_to_be_recorded(self):
+        """기록이 실패했는데 결제창을 띄우면, 다음 사이클이 또 잡고 또 결제한다."""
+        import booking
+        uid = self.make_user("owner")["id"]
+        w = self._watch(uid, auto_book=True, auto_pay=True, party_size=2)
+        paid = []
+        real_finish = store.finish_booking_attempt
+
+        def broken_finish(*a, **k):
+            raise RuntimeError("DB가 잠깐 죽었다")
+
+        try:
+            with unittest.mock.patch.object(store, "finish_booking_attempt",
+                                            broken_finish):
+                out = self._book(w, lambda s, c: {"ok": True, "mov_atkt_no": "P1"},
+                                 pay_fn=lambda *a, **k: paid.append(1) or {"ok": True})
+            self.assertEqual(out["action"], "held", "선점 사실은 알려야 한다")
+            self.assertEqual(paid, [], "기록 없이 결제를 요청했다")
+            self.assertIn("직접 결제", out["pay_error"])
+            # DB에는 pending만 남았지만, 프로세스가 기억하고 막는다.
+            store.set_seat_watch(w["id"], enabled=True)
+            with store.pool().connection() as conn:
+                conn.execute("update booking_attempts set created_at = now() - "
+                             "interval '2 hours' where owner_id = %s", (uid,))
+            again = self._book(store.seat_watch(w["id"]), self.must_not_run)
+            self.assertEqual(again["reason"], "already held")
+        finally:
+            booking._recent_holds.clear()
+            self.assertIs(store.finish_booking_attempt, real_finish)
+
+
+class TestHoldOutcomeClassification(unittest.TestCase):
+    """선점 요청이 나갔는지, 결과를 아는지를 가르는 규칙."""
+
+    def test_rules(self):
+        import booking
+        unknown = booking._hold_outcome_unknown
+        self.assertFalse(unknown({}), "나가지도 않았다")
+        self.assertFalse(unknown({"sent": True, "blocked": "다른 회차"}),
+                         "관문이 끊었다")
+        self.assertTrue(unknown({"sent": True}), "응답이 안 왔다")
+        self.assertTrue(unknown({"sent": True, "body": None}), "본문을 못 읽었다")
+        self.assertFalse(unknown({"sent": True, "body": {"data": {
+            "resultCode": "E01"}}}), "확실히 거절됐다")
+
+    def test_api_hold_driver_failure_is_uncertain(self):
+        import booking
+        import watch as watch_mod
+
+        class Sess:
+            def __init__(self, exc):
+                self.exc = exc
+
+            def post_json(self, path, body):
+                raise self.exc
+
+        ctx = {"seat_labels": ["A1"]}
+        with unittest.mock.patch.object(booking, "live_seats", return_value=[]), \
+                unittest.mock.patch.object(booking.seats_mod, "pick_block",
+                                           return_value=[{"label": "A1"}]), \
+                unittest.mock.patch.object(booking, "hold_body", return_value={}), \
+                unittest.mock.patch.object(booking, "hold_request_mismatch",
+                                           return_value=None):
+            for exc, uncertain in (
+                    (RuntimeError("Target closed"), True),
+                    (watch_mod.RateLimited("예산"), False),
+                    (watch_mod.Throttled("429"), False)):
+                sess = Sess(exc)
+                sess.identity = lambda: {"cust_no": "1"}
+                out = booking.hold_api(sess, dict(ctx, party=1))
+                self.assertFalse(out["ok"])
+                self.assertEqual(bool(out.get("uncertain")), uncertain, exc)
+
+
+class TestPayingSpacesSurviveEviction(TestOwnerSpacesAreIsolated):
+    """회귀: 공간 축출이 결제창까지 닫았다 — 돈은 나가고 좌석은 안 잡힌다."""
+
+    def test_a_space_with_a_live_payment_is_not_evicted(self):
+        import time as _time
+        s, _ = self.make_session()
+        s.use(1)
+        s._space.paying_pages.append((object(), _time.monotonic() + 600))
+        for owner in range(2, watch.OWNER_SPACE_LIMIT + 4):
+            s.use(owner)
+        self.assertIn(1, s._spaces, "결제창이 떠 있는 공간을 닫았다")
+
+    def test_drop_space_refuses_while_paying(self):
+        import time as _time
+        s, _ = self.make_session()
+        s.use(1)
+        s._space.paying_pages.append((object(), _time.monotonic() + 600))
+        self.assertFalse(s.drop_space(1))
+        s._spaces[1].paying_pages.clear()
+        self.assertTrue(s.drop_space(1))
+        self.assertNotIn(1, s._spaces)
+
+
+class TestLoginPicksTheOwnersSpace(DbCase):
+    """회귀: 웹의 '계정 저장'이 공간을 고르지 않고 로그인했다.
+
+    마지막으로 쓰던 남의 공간에 이 사람으로 로그인해 그 사람의 쿠키를 지웠고,
+    아이디를 바꿔도 살아 있는 공간에는 옛 계정이 남아 자동 선점이 그쪽으로 나갔다.
+    """
+
+    def test_login_now_enters_the_owners_space(self):
+        import cgv_login
+        a = self.make_user("owner")["id"]
+        store.set_cgv_account(a, "alice", "pw")
+        used = []
+        session = FakeSession()
+        session.use = used.append
+        cgv_login.login_now(a, session)
+        self.assertEqual(used, [a])
+
+    def test_account_change_drops_the_old_space_first(self):
+        import cgv_login
+        a = self.make_user("owner")["id"]
+        store.set_cgv_account(a, "alice2", "pw")
+        calls = []
+        session = FakeSession()
+        session.use = lambda o: calls.append(("use", o))
+        session.drop_space = lambda o: calls.append(("drop", o)) or True
+        session.has_space = lambda o: False
+        self.assertTrue(cgv_login.relogin_after_account_change(a, session))
+        self.assertEqual(calls[:2], [("drop", a), ("use", a)])
+        self.assertEqual(session.logins, ["alice2"])
+
+
+class TestAdvanceSkipsEmptyAndClosedOwners(unittest.TestCase):
+    """회귀: 앞 소유자의 등록이 비면 뒤 소유자들이 한 번도 진행되지 않았다."""
+
+    def test_rules(self):
+        import booking
+        entered = []
+
+        class Sess:
+            logged_in_owner = None
+
+            def has_space(self, owner):
+                return owner != 3            # 3은 공간이 없다 — 새로 만들면 안 된다
+
+            def use(self, owner):
+                entered.append(owner)
+
+        saved = dict(booking._advance_wanted)
+        booking._advance_wanted.clear()
+        booking._advance_wanted.update({1: {}, 2: {"k": {"rank": 0, "ctx": {}}},
+                                        3: {"k": {"rank": 0, "ctx": {}}}})
+        try:
+            booking.advance_pending(Sess(), budget_ms=1000)
+        finally:
+            booking._advance_wanted.clear()
+            booking._advance_wanted.update(saved)
+        self.assertEqual(entered, [2], "빈 등록 뒤에서 멈췄거나 없는 공간을 열었다")
 if __name__ == "__main__":
     unittest.main()

@@ -1085,6 +1085,40 @@ BOOKING_COLUMNS = """
 """
 
 
+class AlreadyHeld(Exception):
+    """같은 회차에 살아 있는 선점(또는 결과를 모르는 시도)이 이미 있다."""
+
+
+# 결과를 모르는 시도(pending·unknown)를 '아직 살아 있을 수 있는 선점'으로 보는 시간.
+# CGV 선점은 보통 7~10분 안에 풀리므로, 그보다 넉넉히 잡는다. 이 창이 없으면
+# 응답을 못 받은 선점이나 도중에 죽은 시도를 '없던 일'로 보고 같은 회차를 또 잡는다.
+UNSETTLED_HOLD_MINUTES = 30
+
+# 살아 있는 선점의 조건. active_hold와 create_booking_attempt가 같은 규칙을 쓴다.
+_LIVE_HOLD_SQL = (
+    "((status = 'held'"
+    "   and (hold_expires_at is null or hold_expires_at > now()))"
+    " or (status in ('pending', 'unknown')"
+    f"   and created_at > now() - interval '{UNSETTLED_HOLD_MINUTES} minutes'))")
+
+
+def _live_hold_where(seat_watch_id: int | None, owner_id: int | None,
+                     showtime_key: str, scn_ymd: str,
+                     site_nm: str) -> tuple[str, list[Any]]:
+    where: list[str] = []
+    params: list[Any] = []
+    if seat_watch_id is not None:
+        where.append("seat_watch_id = %s")
+        params.append(seat_watch_id)
+    if owner_id is not None and showtime_key and scn_ymd and site_nm:
+        where.append("(owner_id = %s and showtime_key = %s and scn_ymd = %s"
+                     "  and site_nm = %s)")
+        params += [owner_id, showtime_key, scn_ymd, site_nm]
+    if not where:
+        return "false", []
+    return f"({' or '.join(where)}) and {_LIVE_HOLD_SQL}", params
+
+
 def create_booking_attempt(*, seat_watch_id: int | None, owner_id: int | None,
                            showtime_key: str, mov_nm: str, site_nm: str,
                            scn_ymd: str, start_hhmm: str, seat_labels: list[str],
@@ -1094,9 +1128,22 @@ def create_booking_attempt(*, seat_watch_id: int | None, owner_id: int | None,
     **감시가 그새 지워졌으면 None이다.** 그러면 호출자는 선점을 하지 않아야 한다 —
     사용자가 그 감시를 지웠다는 건 그 좌석을 원하지 않는다는 뜻이고, 그런데도
     잡으면 결제까지 이어져 돈이 나간다(watch_was_deleted).
+
+    **같은 회차에 살아 있는 선점이 있으면 AlreadyHeld를 낸다.** 확인과 기록을 한
+    트랜잭션 안에서 회차 단위 advisory lock을 잡고 한다 — 프로세스 락만으로는
+    같은 DB를 쓰는 다른 프로세스(수동 CLI, 다른 호스트)와의 경합을 못 막는다.
     """
+    lock_key = f"booking|{owner_id}|{site_nm}|{scn_ymd}|{showtime_key}"
     try:
         with pool().connection() as conn:
+            conn.execute("select pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
+            where, params = _live_hold_where(seat_watch_id, owner_id,
+                                             showtime_key, scn_ymd, site_nm)
+            live = conn.execute(
+                f"select id from booking_attempts where {where} limit 1",
+                params).fetchone()
+            if live:
+                raise AlreadyHeld(f"선점 시도 {live['id']}가 아직 살아 있습니다")
             row = conn.execute(
                 "insert into booking_attempts"
                 "  (seat_watch_id, owner_id, showtime_key, mov_nm, site_nm,"
@@ -1126,7 +1173,11 @@ def finish_booking_attempt(attempt_id: int, status: str, *,
                            pay_expires_at: datetime | None = None,
                            pay_error: str | None = None,
                            paym_no: str | None = None) -> None:
-    """선점 시도 결과를 확정한다. status: held|failed|expired|cancelled.
+    """선점 시도 결과를 확정한다. status: held|failed|unknown|expired|cancelled.
+
+    unknown은 **선점 요청은 나갔는데 결과를 확인하지 못한** 경우다(응답 시간 초과,
+    본문 파싱 실패, 드라이버 오류). CGV에서는 잡혔을 수 있으므로 실패로 적으면
+    안 된다 — 실패로 적으면 감시가 살아 같은 회차를 또 잡는다(active_hold 참고).
 
     seat_labels를 주면 좌석도 덮어쓴다 — 시도를 열 때 적은 건 감지 시점의
     **후보**이고, 실제로 누른 좌석은 좌석맵에 도착해서 다시 고르기 때문이다
@@ -1140,7 +1191,8 @@ def finish_booking_attempt(attempt_id: int, status: str, *,
     사후에 조회할 수 없다** — 승인은 됐는데 예매가 안 된 건이 생겼을 때 물어볼
     열쇠가 우리에게 없었다(2026-09-07).
     """
-    if status not in ("held", "failed", "expired", "cancelled", "pending"):
+    if status not in ("held", "failed", "expired", "cancelled", "pending",
+                      "unknown"):
         raise ValueError(f"알 수 없는 상태: {status}")
     sets = ["status=%s", "mov_atkt_no=%s", "amount=%s", "hold_expires_at=%s",
             "last_error=%s", "updated_at=%s",
@@ -1193,20 +1245,40 @@ def active_hold(seat_watch_id: int, *, owner_id: int | None = None,
     그래서 회차 신원(소유자·극장·날짜·회차)으로도 함께 찾는다. showtime_key는
     scnsNo|scnSseq라 **하루 안에서만** 유일하므로 날짜와 극장을 반드시 같이 건다
     — 그것만으로 찾으면 다른 날 같은 상영관의 선점을 이 회차 것으로 오인한다.
+
+    **결과를 모르는 시도도 살아 있는 선점으로 본다.** 응답을 못 받은 선점
+    (unknown)과 도중에 프로세스가 죽어 남은 시도(pending)는 CGV에서 잡혔을 수
+    있다. 생긴 지 UNSETTLED_HOLD_MINUTES 안이면 막는다.
     """
-    where = ["seat_watch_id = %s"]
-    params: list[Any] = [seat_watch_id]
-    if owner_id is not None and showtime_key and scn_ymd and site_nm:
-        where.append("(owner_id = %s and showtime_key = %s and scn_ymd = %s"
-                     "  and site_nm = %s)")
-        params += [owner_id, showtime_key, scn_ymd, site_nm]
+    where, params = _live_hold_where(seat_watch_id, owner_id, showtime_key,
+                                     scn_ymd, site_nm)
     with pool().connection() as conn:
         row = conn.execute(
-            f"select {BOOKING_COLUMNS} from booking_attempts"
-            f" where ({' or '.join(where)}) and status = 'held'"
-            "   and (hold_expires_at is null or hold_expires_at > now())"
+            f"select {BOOKING_COLUMNS} from booking_attempts where {where}"
             " order by created_at desc limit 1", params).fetchone()
     return dict(row) if row else None
+
+
+def sibling_seat_watches(watch: dict) -> list[dict]:
+    """같은 소유자가 같은 (영화·극장·날짜)에 건, 켜져 있는 다른 감시들.
+
+    선점에 성공하면 그 감시만 끄는 것으로는 부족하다. 열만 다르게 건 형제 감시는
+    active_hold로 막히지만 **선점이 만료되면** 풀린다 — 사용자가 이미 결제를
+    마쳤어도 그 뒤 취소표에 또 선점·결제 링크가 나간다. 그래서 호출자가 이
+    목록에서 같은 회차를 보는 감시를 골라 함께 끈다(booking.try_auto_book).
+    """
+    if watch.get("owner_id") is None:
+        return []
+    with pool().connection() as conn:
+        rows = conn.execute(
+            f"select {SEAT_WATCH_COLUMNS} from seat_watches"
+            " where owner_id = %s and id <> %s and enabled and scn_ymd = %s"
+            "   and lower(btrim(movie_query)) = lower(btrim(%s))"
+            "   and lower(btrim(site_query)) = lower(btrim(%s))",
+            (watch["owner_id"], watch["id"], watch["scn_ymd"],
+             watch.get("movie_query") or "", watch.get("site_query") or ""),
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 # ── 감시 대상 ───────────────────────────────────────────────────────────────

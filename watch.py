@@ -678,15 +678,50 @@ class CgvSession:
 
         # 넘치면 가장 오래 안 쓴 것부터 닫는다. 기본 공간(None)은 로그인 없는
         # 일들이 쓰므로 남긴다 — 이걸 닫으면 날짜 감시가 매번 홈부터 다시 연다.
+        #
+        # **결제창이 떠 있는 공간은 닫지 않는다.** 컨텍스트를 닫으면 그 안의
+        # 카카오페이 창도 죽고, 그러면 돈은 나가고 좌석은 안 잡힌다(브라우저
+        # 재활용이 has_live_payment로 미루는 것과 같은 이유). 닫을 곳이 그것뿐이면
+        # 잠시 한도를 넘긴다 — 탭 몇 장이 결제 사고보다 싸다.
+        now = time.monotonic()
         while len(self._spaces) >= OWNER_SPACE_LIMIT:
-            victim = next((k for k in self._spaces if k is not None), None)
+            victim = next((k for k, s in self._spaces.items()
+                           if k is not None
+                           and not any(now < until for _, until in s.paying_pages)),
+                          None)
             if victim is None:
+                log.warning("소유자 공간이 %d개로 한도(%d)를 넘습니다 — 남은 공간에 "
+                            "결제창이 떠 있어 닫지 않습니다",
+                            len(self._spaces) + 1, OWNER_SPACE_LIMIT)
                 break
             log.info("소유자 공간이 가득 차 owner %s의 것을 닫습니다", victim)
             self._spaces.pop(victim).close()
 
         self._spaces[owner_id] = self._new_space()
         self._current = owner_id
+
+    def has_space(self, owner_id: int | None) -> bool:
+        """그 소유자의 공간이 이미 열려 있는지. 열지는 않는다."""
+        return owner_id in self._spaces
+
+    def drop_space(self, owner_id: int | None) -> bool:
+        """그 소유자의 공간을 닫는다. CGV 계정을 바꾸거나 지웠을 때 쓴다.
+
+        살아 있는 공간에는 옛 계정의 로그인 쿠키와 logged_in_owner 표시가 남아
+        있어서, 그대로 두면 30분 재활용 전까지 **좌석 조회와 자동 선점이 옛 계정으로
+        나간다.** 결제창이 떠 있으면 닫지 않는다(False) — 그 창이 카카오 승인을
+        받아야 한다. 그때는 다음 로그인 확인(ensure_logged_in)이 계정 불일치를 본다.
+        """
+        space = self._spaces.get(owner_id)
+        if space is None or owner_id is None:
+            return False
+        now = time.monotonic()
+        if any(now < until for _, until in space.paying_pages):
+            return False
+        self._spaces.pop(owner_id).close()
+        if self._current == owner_id:
+            self._current = None
+        return True
 
     @property
     def _space(self) -> "_OwnerSpace":
