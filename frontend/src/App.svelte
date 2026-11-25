@@ -219,6 +219,7 @@
       <Targets
         targets={data?.targets ?? []}
         settings={user.settings}
+        {isOwner}
         onchange={refresh} />
     {:else if tab === 'seats'}
       <Seats onchange={refresh} />

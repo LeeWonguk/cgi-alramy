@@ -3,7 +3,7 @@
   import { get, post, patch, del, SCREEN_TYPES } from '../lib/api.js'
   import { fmtAgo, screenLabel } from '../lib/format.js'
 
-  let { targets = [], settings, onchange } = $props()
+  let { targets = [], settings, isOwner = false, onchange } = $props()
 
   let catalog = $state({ movies: [], sites: [], regions: [], refreshed_at: null })
   let refreshing = $state(false)
@@ -126,9 +126,11 @@
     <h2>감시 대상 추가</h2>
     <div class="row small muted">
       목록 갱신 {fmtAgo(catalog.refreshed_at)}
-      <button class="ghost" onclick={refreshCatalog} disabled={refreshing}>
-        {refreshing ? '받는 중…' : '영화·극장 목록 다시 받기'}
-      </button>
+      {#if isOwner}
+        <button class="ghost" onclick={refreshCatalog} disabled={refreshing}>
+          {refreshing ? '받는 중…' : '영화·극장 목록 다시 받기'}
+        </button>
+      {/if}
     </div>
   </div>
 

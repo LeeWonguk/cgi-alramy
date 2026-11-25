@@ -33,6 +33,13 @@ PLIST_TEMPLATE = """<?xml version="1.0" encoding="UTF-8"?>
         <string>--port</string>
         <string>{port}</string>
     </array>
+    <!-- stderr는 launchd.err.log로 가는데 그 파일은 돌려쓰지 않는다. 같은 줄이
+         logs/의 돌려쓰는 로그에 남으므로 여기에는 경고부터만 낸다. -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>CGV_LOG_STDERR_LEVEL</key>
+        <string>WARNING</string>
+    </dict>
     <key>WorkingDirectory</key>
     <string>{root}</string>
     <key>RunAtLoad</key>

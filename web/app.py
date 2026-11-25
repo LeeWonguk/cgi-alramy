@@ -31,6 +31,7 @@ from flask import (Flask, g, jsonify, redirect, request,  # noqa: E402
                    send_from_directory, session)
 from flask.json.provider import DefaultJSONProvider  # noqa: E402
 from werkzeug.middleware.proxy_fix import ProxyFix  # noqa: E402
+from werkzeug.security import safe_join  # noqa: E402
 
 import auth  # noqa: E402
 import store  # noqa: E402
@@ -619,6 +620,11 @@ def register_api(app: Flask) -> None:
 
     @app.post("/api/catalog/refresh")
     def refresh_catalog():
+        # 공용 브라우저 워커와 요청 예산을 쓰는 일이다 — 폴러가 하루 한 번 알아서
+        # 하므로 손으로 당기는 건 소유자만.
+        denied = owner_only()
+        if denied:
+            return denied
         try:
             result = parts(app)["worker"].run(
                 watch.refresh_catalog, label="catalog", timeout=LOOKUP_TIMEOUT
@@ -716,9 +722,14 @@ def register_api(app: Flask) -> None:
         denied = owner_only()
         if denied:
             return denied
-        if store.user(user_id) is None:
+        target = store.user(user_id)
+        if target is None:
             return fail("없는 사용자입니다", 404)
         data = body()
+        # 소유자는 한 명뿐이고 넘길 길이 없다 — 자기를 차단하면 DB를 직접 고치는
+        # 수밖에 없다. 화면은 버튼을 숨기지만 API도 막는다.
+        if "status" in data and target.get("is_owner"):
+            return fail("소유자의 상태는 바꿀 수 없습니다")
         if "status" in data:
             try:
                 store.set_user_status(user_id, str(data["status"]))
@@ -944,7 +955,10 @@ def register_static(app: Flask) -> None:
     @app.get("/<path:filename>")
     def assets(filename: str):
         # SPA라 알 수 없는 경로는 index.html로 넘긴다 (API는 위에서 이미 처리).
-        if (STATIC_DIR / filename).is_file():
+        # **경로를 먼저 가둔다.** 바로 is_file()을 부르면 '..%2F'로 정적 폴더
+        # 밖 파일의 존재 여부가 404/200 차이로 드러난다(로그인 없이).
+        safe = safe_join(str(STATIC_DIR), filename)
+        if safe is not None and Path(safe).is_file():
             return send_from_directory(STATIC_DIR, filename)
         return home()
 

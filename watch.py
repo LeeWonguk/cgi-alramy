@@ -292,6 +292,7 @@ def setup_logging(verbose: bool) -> None:
 
     stream = logging.StreamHandler(sys.stderr)
     stream.setFormatter(fmt)
+    stream.setLevel(_stderr_log_level())
 
     log.setLevel(logging.DEBUG if verbose else logging.INFO)
     log.handlers.clear()  # 진입점이 여러 개라 두 번 불릴 수 있다
@@ -300,6 +301,26 @@ def setup_logging(verbose: bool) -> None:
     # 루트로 올려보내지 않는다. 의존 패키지 중 하나가 logging.basicConfig()를
     # 부르면 루트에 핸들러가 붙어 같은 줄이 두 번 찍힌다.
     log.propagate = False
+
+
+def _stderr_log_level() -> int:
+    """stderr로 내보낼 최소 수준.
+
+    **launchd 아래에서는 경고부터만 낸다.** launchd는 stderr를 logs/launchd.err.log에
+    그대로 붙이는데 그 파일은 돌려쓰지 않는다. 같은 줄이 이미 돌려쓰는 파일
+    (LOG_PATH)에 남으므로 둘 다 INFO를 받으면 한쪽만 끝없이 자란다 — 실측
+    (2026-11-25) 140MB, 137만 줄이었다. 터미널·Docker(`docker compose logs`)는
+    stderr가 유일한 창구라 지금처럼 다 낸다. CGV_LOG_STDERR_LEVEL로 덮어쓸 수 있다.
+    """
+    forced = os.environ.get("CGV_LOG_STDERR_LEVEL", "").strip().upper()
+    if forced:
+        level = logging.getLevelName(forced)
+        if isinstance(level, int):
+            return level
+    # launchd가 띄운 프로세스는 부모가 launchd(pid 1)다.
+    if sys.platform == "darwin" and os.getppid() == 1:
+        return logging.WARNING
+    return logging.NOTSET
 
 
 @contextmanager
@@ -1727,6 +1748,10 @@ def build_open_message(
 
 
 # ── 메인 확인 로직 ──────────────────────────────────────────────────────────
+# '감시 대상이 없습니다'를 이미 알렸는지 — 상태가 바뀔 때만 한 번 찍는다.
+_warned_no_targets = False
+
+
 def within_lookahead(ymd: str, lookahead_days: int) -> bool:
     if lookahead_days <= 0:
         return True
@@ -1888,8 +1913,14 @@ def check_all(cgv: CgvSession | None = None, *, dry_run: bool = False) -> dict:
     summary = {"targets_checked": 0, "requests": 0, "new_dates": 0, "alerts_sent": 0}
 
     if not rows:
-        log.warning("감시 대상이 없습니다 — 웹에서 추가하거나 --migrate를 실행하세요")
+        # 처음 비었을 때만 경고한다. 좌석 감시만 쓰는 건 정상 상태인데, 매 바퀴
+        # 경고를 찍으면 5초에 한 줄, 하루 1.7만 줄이 정작 볼 경고를 묻는다.
+        global _warned_no_targets
+        if not _warned_no_targets:
+            log.warning("감시 대상이 없습니다 — 웹에서 추가하거나 --migrate를 실행하세요")
+            _warned_no_targets = True
         return summary
+    _warned_no_targets = False
 
     messages: list[dict] = []  # 운영 알림 — 상태 진행과 무관
     deferred: list[dict] = []  # 전송에 성공해야 상태를 미는 날짜 알림

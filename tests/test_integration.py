@@ -2245,5 +2245,32 @@ class TestAdvanceSkipsEmptyAndClosedOwners(unittest.TestCase):
             booking._advance_wanted.clear()
             booking._advance_wanted.update(saved)
         self.assertEqual(entered, [2], "빈 등록 뒤에서 멈췄거나 없는 공간을 열었다")
+
+
+
+class TestSmallAuthHoles(TestCheckNowIsOwnerOnly):
+    """회귀: 화면만 막고 API는 열려 있던 것들."""
+
+    def test_the_owner_cannot_lock_themselves_out(self):
+        owner = self.make_user("owner")
+        self.login_as(owner["id"])
+        resp = self.client.patch(f"/api/users/{owner['id']}",
+                                 json={"status": "blocked"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(store.user(owner["id"])["status"], "approved")
+
+    def test_catalog_refresh_is_owner_only(self):
+        self.make_user("owner")
+        member = self.make_user("member")
+        store.set_user_status(member["id"], "approved")
+        self.login_as(member["id"])
+        self.assertEqual(self.client.post("/api/catalog/refresh").status_code, 403)
+
+    def test_the_spa_fallback_does_not_probe_outside_files(self):
+        """정적 폴더 밖 파일이 있든 없든 같은 답이어야 한다(로그인 없이)."""
+        deep = "..%2F" * 12
+        there = self.client.get(f"/{deep}etc%2Fpasswd")
+        missing = self.client.get(f"/{deep}etc%2Fno-such-file-here")
+        self.assertEqual(there.status_code, missing.status_code)
 if __name__ == "__main__":
     unittest.main()
