@@ -418,3 +418,13 @@ ALTER TABLE seat_watches ADD COLUMN IF NOT EXISTS
 -- 그때는 비어 있다.
 ALTER TABLE booking_attempts ADD COLUMN IF NOT EXISTS paym_no text;
 
+
+
+-- ── CGV 로그인 연속 실패 횟수 ─────────────────────────────────────────────────
+-- 비밀번호가 바뀌었거나 캡차를 못 읽으면 로그인이 실패하는데, 예전에는 다음
+-- 좌석 사이클(5초 뒤)이 곧장 다시 시도했다. 시도마다 워커가 ~25초 묶여 다른
+-- 사용자의 감지가 밀리고, CGV에는 틀린 비밀번호 로그인이 분당 수 회 들어간다.
+-- 이 횟수로 재시도 간격을 늘린다(cgv_login.LOGIN_BACKOFF_SECONDS). 로그인에
+-- 성공하거나 사용자가 계정을 다시 저장하면 0으로 돌아간다.
+ALTER TABLE cgv_accounts ADD COLUMN IF NOT EXISTS
+    login_failures integer NOT NULL DEFAULT 0;

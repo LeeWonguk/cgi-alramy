@@ -755,7 +755,8 @@ def warm_schedules(session, catalog, group, *, cost=None,
 
 
 def _prefetch_seat_maps(session, catalog, group, *, cost=None,
-                        sched_cache=None, unchanged: set | None = None) -> dict:
+                        sched_cache=None, unchanged: set | None = None,
+                        cycle_maps: dict | None = None) -> dict:
     """이 소유자가 볼 좌석맵을 큐에 쌓고, **예산만큼만** 받아 온다.
 
     예전에는 볼 것을 매 바퀴 전부 받으려 했다. 사이클을 11.8초에서 2.2초로
@@ -768,6 +769,13 @@ def _prefetch_seat_maps(session, catalog, group, *, cost=None,
 
     큐 순서는 상영일이 가까운 것부터다(seat_priority). 예산이 빠듯하면 급한
     것부터 쓰이고, 남으면 먼 날짜도 같은 바퀴에 처리된다.
+
+    **cycle_maps는 이 바퀴에 이미 받은 좌석맵이다(소유자 공통).** 잔여 좌석 수
+    기록(_last_count)은 회차 단위라 소유자를 가리지 않는다. 앞 소유자가 숫자가
+    움직인 회차를 받으면서 기록을 새 값으로 바꾸면, 같은 바퀴의 뒤 소유자에게는
+    그 회차가 '변화 없음'이 되어 최대 FULL_REFRESH_SECONDS 동안 못 본다 — 4~45초
+    짜리 취소표는 그 사이에 끝난다. 좌석맵은 계정과 무관하므로 받은 것을 나눠 쓴다.
+    요청도 그만큼 준다.
     """
     import watch
 
@@ -775,6 +783,7 @@ def _prefetch_seat_maps(session, catalog, group, *, cost=None,
     queue: dict = _pending.setdefault(owner, {})
     if unchanged is None:
         unchanged = set()
+    shared: dict = {}
 
     # 아래 루프가 날짜마다 `_schedule`을 부르는데, 그걸 하나씩 받으면 왕복이
     # 줄줄이 쌓인다. 먼저 한꺼번에 받아 캐시에 채워 두면 그 호출들이 캐시에
@@ -808,6 +817,10 @@ def _prefetch_seat_maps(session, catalog, group, *, cost=None,
         gap = SEAT_RECHECK_SECONDS[min(rank, len(SEAT_RECHECK_SECONDS) - 1)]
         for row in rows_to_check(w, schedule):
             key = seat_map_key(w, row, site_no)
+            if cycle_maps is not None and key in cycle_maps:
+                shared[key] = cycle_maps[key]
+                queue.pop(key, None)
+                continue
             if key in queue:
                 continue
             # **상영표가 이미 잔여 좌석 수를 알려 줬다.** 그 값이 그대로면 이
@@ -851,7 +864,7 @@ def _prefetch_seat_maps(session, catalog, group, *, cost=None,
                 site_no=key[0], scns_no=key[1], ymd=key[2], scn_sseq=key[3]))
 
     if not queue:
-        return {}
+        return shared
     now = time.monotonic()
 
     # 2) 큐가 무한정 자라지 않게. 넘치면 가장 안 급한 것부터 버린다 — 그 회차는
@@ -872,18 +885,20 @@ def _prefetch_seat_maps(session, catalog, group, *, cost=None,
     if allowance <= 0:
         if cost:
             cost.hit(f"예산소진 대기{len(queue)}건")
-        return {}
+        return shared
     ordered = sorted(queue, key=order)[:allowance]
     paths = [queue[k][2] for k in ordered]
 
     with cost.call("좌석맵(묶음)") if cost else contextlib.nullcontext():
         results = session.get_json_many(paths, seat_fields=SEAT_FIELDS)
 
-    out = {}
+    out = dict(shared)
     for key, payload in zip(ordered, results):
         if payload is None:
             continue            # 못 받았다 — 큐에 남겨 다음 창에 다시 본다
         out[key] = payload.get("data") or {}
+        if cycle_maps is not None:
+            cycle_maps[key] = out[key]
         queue.pop(key, None)
         _last_fetched[key] = time.monotonic()
     if queue and cost:
@@ -927,6 +942,8 @@ def check_seat_watches(session, *, dry_run: bool = False) -> dict:
     # 자료라, 오래 들고 있으면 그게 곧 감지 지연이 된다.
     sched_cache: dict[tuple, list] = {}
     warmed: set[str] = set()
+    # 이 바퀴에 받은 좌석맵 — 소유자끼리 나눠 쓴다(_prefetch_seat_maps 참고).
+    cycle_maps: dict[tuple, dict] = {}
     # 미리 진행해 둘 회차 목록도 **이 바퀴에 새로 쌓는다.** 누적해 두면 감시를
     # 지우거나 회차가 사라졌을 때 그 항목이 영원히 남아, 우선순위를 흐리고 없는
     # 회차의 탭을 계속 세우게 된다.
@@ -965,7 +982,8 @@ def check_seat_watches(session, *, dry_run: bool = False) -> dict:
         try:
             prefetched = _prefetch_seat_maps(session, catalog, group, cost=cost,
                                              sched_cache=sched_cache,
-                                             unchanged=unchanged)
+                                             unchanged=unchanged,
+                                             cycle_maps=cycle_maps)
         except (watch.Throttled, watch.RateLimited):
             # **이것만은 삼키지 않는다.** 미리 받기가 거절당했다는 건 본 루프도
             # 거절당한다는 뜻이라, 넘어가면 감시마다 개별 요청이 한 번씩 더
@@ -1140,7 +1158,11 @@ def _check_one_seat_watch(session, catalog, w, webhook, webhook_kind,
         key = showtime_key(row)
         # 상영표의 잔여 좌석 수가 그대로였다 — 좌석 배치가 안 바뀌었으므로
         # 직전 상태를 그대로 쓴다. **확인한 것이지 건너뛴 게 아니다**(checked).
-        if unchanged and seat_map_key(w, row, site_no) in unchanged:
+        # **이 감시가 그 회차를 처음 보는 거라면 예외다.** 복사할 직전 상태가
+        # 없어 기준선이 30초 동안 안 잡히고, 자동 예매의 첫 관측 선점도 그만큼
+        # 늦는다. 그때는 아래에서 좌석맵을 받는다.
+        if unchanged and key in prev \
+                and seat_map_key(w, row, site_no) in unchanged:
             if key in prev:
                 fresh_state[key] = prev[key]
             checked += 1
@@ -1277,12 +1299,13 @@ def _check_one_seat_watch(session, catalog, w, webhook, webhook_kind,
         # fresh_state가 비어 있어도 error만 남기고 상태는 유지한다.
         store.save_seat_state(w["id"], fresh_state or prev, error=error)
 
-    sent = 0
+    # **기다리지 않는다.** 이 함수는 브라우저 워커 위에서 돈다 — 웹훅이 느리면
+    # 그동안 다른 모든 감시의 감지와 선점이 멈춘다. 상태는 위에서 이미 저장했으니
+    # 전송 결과로 바꿀 것도 없다. 반환값은 '보내려고 넘긴 수'다.
     for alert in alerts:
-        if watch.deliver_alert(alert.get("kind", "seat_open"), alert["body"],
-                               dry_run=dry_run, owner_id=w["owner_id"],
-                               webhook_url=webhook, webhook_kind=webhook_kind,
-                               mov_nm=mov_nm, site_nm=site_nm,
-                               dates=[w["scn_ymd"]], seat_watch_id=w["id"]):
-            sent += 1
-    return sent
+        watch.deliver_alert_later(alert.get("kind", "seat_open"), alert["body"],
+                                  dry_run=dry_run, owner_id=w["owner_id"],
+                                  webhook_url=webhook, webhook_kind=webhook_kind,
+                                  mov_nm=mov_nm, site_nm=site_nm,
+                                  dates=[w["scn_ymd"]], seat_watch_id=w["id"])
+    return len(alerts)

@@ -827,6 +827,158 @@ class TestPendingQueue(unittest.TestCase):
         self.assertLessEqual(len(seats._pending[7]), seats.PENDING_LIMIT)
 
 
+class TestASecondOwnerSeesTheSameCancellation(TestPendingQueue):
+    """회귀: 잔여 좌석 수 기록은 회차 단위인데 프리페치는 소유자마다 돈다.
+
+    앞 소유자가 숫자가 움직인 회차를 받으면서 기록을 새 값으로 바꾸면, 같은
+    바퀴의 뒤 소유자에게는 그 회차가 '변화 없음'이 되어 30초 동안 못 봤다.
+    """
+
+    def owner_group(self, owner):
+        return [dict(w, owner_id=owner) for w in self.group([self.ymd(0)])]
+
+    def test_the_cancellation_reaches_both_owners(self):
+        s = self.Sess(limit=100)
+        # 첫 바퀴 — 둘 다 기준선을 잡는다.
+        cycle: dict = {}
+        seats._prefetch_seat_maps(s, self.Cat(), self.owner_group(1),
+                                  sched_cache={}, cycle_maps=cycle)
+        seats._prefetch_seat_maps(s, self.Cat(), self.owner_group(2),
+                                  sched_cache={}, cycle_maps=cycle)
+        s.budget._sent.clear()
+        s.free += 1                                    # 취소표가 났다
+        cycle = {}
+        first = seats._prefetch_seat_maps(s, self.Cat(), self.owner_group(1),
+                                          sched_cache={}, cycle_maps=cycle)
+        asked = list(s.asked)
+        second = seats._prefetch_seat_maps(s, self.Cat(), self.owner_group(2),
+                                           sched_cache={}, cycle_maps=cycle)
+        self.assertTrue(first)
+        self.assertEqual(set(second), set(first),
+                         "뒤 소유자에게 그 회차가 '변화 없음'이 됐다")
+        self.assertEqual(s.asked, asked, "이미 받은 좌석맵을 또 요청했다")
+
+
+class TestDeferredAlertsDoNotBlock(unittest.TestCase):
+    """회귀: 웹훅을 브라우저 워커 위에서 기다려, 느린 웹훅이 감지·선점을 멈췄다."""
+
+    def test_the_caller_returns_before_the_webhook_answers(self):
+        import threading
+        import unittest.mock as m
+        import watch
+
+        gate = threading.Event()
+        sent = []
+
+        def slow_send(body, **kw):
+            gate.wait(5)
+            sent.append(body)
+            return True
+
+        with m.patch.object(watch.store, "record_alert", return_value=1), \
+                m.patch.object(watch.store, "mark_alert_delivered") as marked, \
+                m.patch.object(watch, "send_webhook", slow_send):
+            fut = watch.deliver_alert_later("seat_open", "빈자리", owner_id=1)
+            self.assertEqual(sent, [], "전송을 기다렸다")
+            gate.set()
+            self.assertTrue(fut.result(5))
+            marked.assert_called_once_with(1)
+
+
+class TestThrottlingDoesNotFallBackToTheCatalog(unittest.TestCase):
+    """회귀: 날짜 확인이 429·예산 소진을 '코드가 낡았다'로 보고 목록을 다시 받았다.
+
+    목록 요청도 거절당해 check_all 전체가 죽고, 폴러는 좌석 사이클까지 건너뛰고,
+    3바퀴면 거짓 '접속 실패' 알림이 나갔다.
+    """
+
+    def test_rules(self):
+        import unittest.mock as m
+        import watch
+
+        class Cgv:
+            requests = 0
+            asked = []
+
+            def bookable_dates(self, site_no, mov_no):
+                self.asked.append(("dates", site_no))
+                raise watch.RateLimited("예산을 다 썼습니다")
+
+        class Cat:
+            def __init__(self, cgv):
+                pass
+
+            def resolve_movie(self, q):
+                raise AssertionError("요청 한도에 걸렸는데 목록으로 넘어갔다")
+
+            resolve_site = resolve_movie
+
+        row = {"id": 1, "movie_query": "오디세이", "site_query": "용산",
+               "screen_types": [], "owner_id": 1, "owner_webhook_url": None,
+               "owner_webhook_kind": None, "owner_lookahead_days": 0,
+               "owner_include_showtimes": False}
+        prev = {"mov_no": "M1", "site_no": "0013", "mov_nm": "오디세이",
+                "site_nm": "용산"}
+        cgv = Cgv()
+        with m.patch.object(watch.store, "settings_all",
+                            return_value={"lookahead_days": 0,
+                                          "include_showtimes": False}), \
+                m.patch.object(watch.store, "targets", return_value=[row, row]), \
+                m.patch.object(watch.store, "prev_state", return_value=prev), \
+                m.patch.object(watch, "cached_ids",
+                               return_value=("M1", "0013", "오디세이", "용산")), \
+                m.patch.object(watch, "Catalog", Cat), \
+                m.patch.object(watch.store, "config_error_signature",
+                               return_value=None), \
+                m.patch.object(watch.store, "clear_global_fail"), \
+                m.patch.object(watch.store, "record_fail") as record_fail:
+            watch.check_all(cgv)
+        self.assertEqual(len(cgv.asked), 1, "남은 대상도 같은 답을 받는데 계속 물었다")
+        record_fail.assert_not_called()
+
+
+class TestLoginBackoff(unittest.TestCase):
+    """회귀: 로그인이 실패하면 5초 뒤 사이클이 곧장 캡차 로그인을 다시 했다."""
+
+    def test_rules(self):
+        from datetime import datetime, timedelta, timezone
+        import cgv_login
+
+        now = datetime.now(timezone.utc)
+        left = cgv_login.login_backoff_left
+        self.assertEqual(left(None), 0)
+        self.assertEqual(left({"status": "linked", "login_failures": 0}), 0)
+        self.assertGreater(left({"status": "error", "login_failures": 1,
+                                 "updated_at": now}), 0)
+        self.assertEqual(left({"status": "error", "login_failures": 1,
+                               "updated_at": now - timedelta(minutes=6)}), 0)
+        # 실패가 쌓일수록 길어진다.
+        self.assertGreater(left({"status": "error", "login_failures": 2,
+                                 "updated_at": now - timedelta(minutes=6)}), 0)
+        self.assertGreater(left({"status": "error", "login_failures": 9,
+                                 "updated_at": now - timedelta(hours=1)}), 0)
+
+
+class TestAdvancedStageKeepsItsArrivalTime(unittest.TestCase):
+    """회귀: 준비된 탭을 매 패스 같은 단계로 다시 적으며 시각을 갱신해 8분 상한이 무력했다."""
+
+    def test_rules(self):
+        import watch
+        session = watch.CgvSession.__new__(watch.CgvSession)
+        session._spaces = watch.OrderedDict()
+        session._current = None
+        space = watch._OwnerSpace(None, None)
+        session._spaces[None] = space
+        space.advanced_pages["k"] = object()
+        session.set_advanced_stage("k", "VISITOR")
+        space.advance_state["k"]["at"] -= 600           # 10분 전에 도달했다
+        arrived = space.advance_state["k"]["at"]
+        session.set_advanced_stage("k", "VISITOR")
+        self.assertEqual(space.advance_state["k"]["at"], arrived)
+        session.set_advanced_stage("k", "DATED")
+        self.assertNotEqual(space.advance_state["k"]["at"], arrived)
+
+
 class TestSchedulesAreBatched(unittest.TestCase):
     """상영표도 묶어 받는다 — 하나씩 받으면 왕복이 줄줄이 쌓인다.
 

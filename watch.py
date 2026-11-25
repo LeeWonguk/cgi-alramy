@@ -23,9 +23,11 @@ import logging.handlers
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -845,6 +847,14 @@ class CgvSession:
         if key not in space.advanced_pages:
             space.advance_state.pop(key, None)
             return
+        # **같은 단계면 시각을 갱신하지 않는다.** 'at'은 그 단계에 **도달한**
+        # 시각이다. 준비된 탭은 매 패스 같은 단계로 다시 기록되는데, 그때마다
+        # 시각을 새로 찍으면 PREADVANCE_MAX_AGE(8분) 상한이 영영 걸리지 않는다
+        # — CGV가 부분 진행된 예매 세션을 만료시킨 탭을 30분 재활용 때까지 믿고,
+        # 선점 순간에 그 탭으로 들어가 기회를 잃는다.
+        record = space.advance_state.get(key)
+        if record and record.get("state") == stage:
+            return
         space.advance_state[key] = {"state": stage, "at": time.monotonic()}
 
     def drop_advanced_page(self, key: str, *, close: bool = True) -> bool:
@@ -1569,6 +1579,62 @@ def deliver_alert(kind: str, body: str, *, dry_run: bool = False,
     return False
 
 
+# 웹훅을 보내는 전용 스레드. 브라우저 워커가 웹훅을 기다리면 그동안 좌석 감지·
+# 선점이 전부 멈춘다 — send_webhook은 최악에 15초 × 3회 + 6초(약 51초)를 쓴다.
+# 스레드 하나로 두어 알림 순서를 지킨다(선점됨 → 결제 링크 같은 흐름이 뒤집히지
+# 않게).
+_notifier: ThreadPoolExecutor | None = None
+_notifier_lock = threading.Lock()
+
+
+def _notify_executor() -> ThreadPoolExecutor:
+    global _notifier
+    with _notifier_lock:
+        if _notifier is None:
+            _notifier = ThreadPoolExecutor(max_workers=1,
+                                           thread_name_prefix="cgv-notify")
+        return _notifier
+
+
+def deliver_alert_later(kind: str, body: str, *, dry_run: bool = False,
+                        webhook_url: str | None = None,
+                        webhook_kind: str | None = None, **record) -> Future | None:
+    """이력은 지금 남기고 전송은 알림 스레드에 넘긴다. 전송 결과를 안 기다린다.
+
+    **전송 결과로 상태를 밀지 않는 알림에만 쓴다.** 날짜 알림은 성공해야 상태를
+    밀므로(check_all의 deferred) 여기 오면 안 된다. 좌석·선점 알림은 상태를
+    먼저 저장하므로 결과를 기다릴 이유가 없다.
+
+    이력을 먼저 남기므로 전송이 실패해도 화면의 '이력'에 미전송으로 보인다.
+    반환한 Future는 테스트가 전송을 기다릴 때만 쓴다.
+    """
+    if dry_run:
+        deliver_alert(kind, body, dry_run=True)
+        return None
+    alert_id = store.record_alert(
+        kind, body, target_id=record.get("target_id"),
+        owner_id=record.get("owner_id"), mov_nm=record.get("mov_nm"),
+        site_nm=record.get("site_nm"), dates=record.get("dates") or [],
+        seat_watch_id=record.get("seat_watch_id"))
+
+    def send() -> bool:
+        try:
+            if send_webhook(body, webhook_url=webhook_url, kind=webhook_kind):
+                store.mark_alert_delivered(alert_id)
+                return True
+        except Exception:  # noqa: BLE001 - 알림 스레드가 죽으면 뒤 알림도 끊긴다
+            log.exception("알림 %s를 보내지 못했습니다", alert_id)
+        return False
+
+    return _notify_executor().submit(send)
+
+
+def flush_alerts(timeout: float = 60.0) -> None:
+    """지금까지 넘긴 알림이 다 나갈 때까지 기다린다(테스트·CLI 종료용)."""
+    done = _notify_executor().submit(lambda: None)
+    done.result(timeout=timeout)
+
+
 def screen_label(row: dict) -> str:
     """상영 한 건의 상영관 표기 — 'IMAX LASER 2D IMAX관' 같은 형태."""
     kind = row.get("movkndDsplNm") or ""
@@ -1859,26 +1925,44 @@ def check_all(cgv: CgvSession | None = None, *, dry_run: bool = False) -> dict:
         dates: list[str] | None = None
         mov_no = site_no = mov_nm = site_nm = ""
 
+        cached_codes = cached_dates = None
         if ids is not None:
             mov_no, site_no, mov_nm, site_nm = ids
             try:
                 dates = cgv.bookable_dates(site_no, mov_no)
+            except (Throttled, RateLimited) as exc:
+                # **목록으로 넘어가지 않는다.** 예산이 바닥났거나 CGV가 거절한
+                # 것이지 코드가 낡은 게 아니다. 넘어가면 목록 요청이 또 거절당해
+                # 사이클이 통째로 죽고, 좌석 사이클까지 건너뛰고, 3바퀴면 거짓
+                # '접속 실패' 알림이 나간다. 남은 대상도 같은 답을 받으므로 멈춘다.
+                log.info("요청 한도에 걸려 날짜 확인을 다음 바퀴로 미룹니다: %s", exc)
+                break
             except RuntimeError as exc:
                 log.debug("캐시된 코드로 조회 실패 — 목록을 다시 받습니다: %s", exc)
                 dates = None
             if not dates:
                 # 종영·재편성으로 코드가 낡았을 수 있다. 목록으로 확인한다.
+                # 빈 목록은 '아직 회차가 없다'는 정상 상태일 수도 있어서, 목록이
+                # 같은 코드를 돌려주면 같은 요청을 다시 보내지 않는다.
+                cached_codes, cached_dates = (mov_no, site_no), dates
                 ids = None
 
         if ids is None:
-            movie, movie_problem = resolve(movie_query, catalog.movies, "movNm")
+            try:
+                # DB 캐시를 먼저 본다(못 찾을 때만 새로 받는다). 예전에는 매번
+                # 목록 API를 직접 불러, 회차가 아직 없는 대상마다 바퀴당 두 건씩
+                # 더 나갔다.
+                movie, movie_problem = catalog.resolve_movie(movie_query)
+                site, site_problem = catalog.resolve_site(site_query)
+            except (Throttled, RateLimited) as exc:
+                log.info("요청 한도에 걸려 날짜 확인을 다음 바퀴로 미룹니다: %s", exc)
+                break
 
             # 이름이 여러 영화에 걸리는 건 설정 오류다 — 확인을 진행할 수 없다.
             if movie is None and movie_problem != "일치하는 항목이 없습니다":
                 add_config_error(owner_id, f"영화 '{movie_query}': {movie_problem}")
                 continue
 
-            site, site_problem = resolve(site_query, catalog.sites, "siteNm")
             if site is None:
                 add_config_error(owner_id, f"극장 '{site_query}': {site_problem}")
                 continue
@@ -1895,7 +1979,13 @@ def check_all(cgv: CgvSession | None = None, *, dry_run: bool = False) -> dict:
             mov_no, site_no = movie["movNo"], site["siteNo"]
             mov_nm = movie["movNm"]
             try:
-                dates = cgv.bookable_dates(site_no, mov_no)
+                if cached_codes == (mov_no, site_no) and cached_dates is not None:
+                    dates = cached_dates     # 방금 같은 코드로 받은 답이다
+                else:
+                    dates = cgv.bookable_dates(site_no, mov_no)
+            except (Throttled, RateLimited) as exc:
+                log.info("요청 한도에 걸려 날짜 확인을 다음 바퀴로 미룹니다: %s", exc)
+                break
             except RuntimeError as exc:
                 # 날짜는 갱신하지 않는다 — 다음 성공 때 그 사이 열린 날짜를 잡는다.
                 fails = (int(prev.get("fail_count", 0)) + 1 if dry_run

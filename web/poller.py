@@ -101,7 +101,15 @@ class Poller:
             summary = self._worker.run(watch.check_all, label=f"cycle:{trigger}")
         except Exception as exc:  # noqa: BLE001 - 브라우저 기동 실패 등
             store.finish_cycle(cycle_id, ok=False, error=str(exc))
-            watch.report_connect_failure(exc, dry_run=False)
+            # 요청 한도는 접속 실패가 아니다 — 세면 3바퀴 만에 거짓 '사이트에
+            # 접속하지 못했습니다' 알림이 나간다.
+            if not isinstance(exc, (watch.Throttled, watch.RateLimited)):
+                watch.report_connect_failure(exc, dry_run=False)
+            # **좌석 사이클은 그래도 돈다.** 날짜 확인과 좌석 확인은 서로 다른
+            # 일이라, 한쪽이 실패했다고 취소표 감지까지 한 바퀴를 통째로 쉬면
+            # 4~45초짜리 취소표를 그대로 놓친다. 브라우저가 정말 죽었다면 좌석
+            # 사이클도 실패해 제 로그를 남긴다.
+            self._run_seat_cycle(trigger)
             return {"error": str(exc)}
 
         store.finish_cycle(cycle_id, ok=True, **watch.summary_fields(summary))

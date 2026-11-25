@@ -558,7 +558,8 @@ def delete_user(user_id: int) -> bool:
 # 화면·API로 나가는 값에는 비밀번호를 절대 싣지 않는다. cgv_account_view가 상태와
 # 아이디만 추려 내보내고, 원문 비밀번호는 cgv_password()로 로그인 직전에만 푼다.
 CGV_ACCOUNT_COLUMNS = """
-    owner_id, cgv_user_id, status, last_login_at, last_error, created_at, updated_at
+    owner_id, cgv_user_id, status, last_login_at, last_error, created_at, updated_at,
+    login_failures
 """
 
 
@@ -588,7 +589,7 @@ def set_cgv_account(owner_id: int, cgv_user_id: str, password: str) -> dict:
             " on conflict (owner_id) do update set"
             "   cgv_user_id = excluded.cgv_user_id,"
             "   password_enc = excluded.password_enc,"
-            "   status = 'unlinked', last_error = null,"
+            "   status = 'unlinked', last_error = null, login_failures = 0,"
             "   updated_at = excluded.updated_at",
             (owner_id, cgv_user_id, enc, stamp, stamp),
         )
@@ -638,14 +639,18 @@ def set_cgv_account_status(owner_id: int, status: str,
         if status == "linked":
             conn.execute(
                 "update cgv_accounts set status = 'linked', last_login_at = %s,"
-                "   last_error = null, updated_at = %s where owner_id = %s",
+                "   last_error = null, login_failures = 0, updated_at = %s"
+                " where owner_id = %s",
                 (stamp, stamp, owner_id),
             )
         else:
+            # error면 연속 실패를 하나 올린다 — 재시도 간격이 이걸 본다.
             conn.execute(
                 "update cgv_accounts set status = %s, last_error = %s,"
+                "   login_failures = case when %s = 'error'"
+                "       then login_failures + 1 else login_failures end,"
                 "   updated_at = %s where owner_id = %s",
-                (status, error, stamp, owner_id),
+                (status, error, status, stamp, owner_id),
             )
     return cgv_account(owner_id)
 
@@ -677,7 +682,8 @@ def set_cgv_tokens(owner_id: int, tokens: dict[str, str]) -> None:
     with pool().connection() as conn:
         conn.execute(
             "update cgv_accounts set session_enc = %s, status = 'linked',"
-            "   last_login_at = %s, last_error = null, updated_at = %s"
+            "   last_login_at = %s, last_error = null, login_failures = 0,"
+            "   updated_at = %s"
             " where owner_id = %s",
             (enc, stamp, stamp, owner_id),
         )

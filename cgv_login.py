@@ -23,11 +23,34 @@ browser_worker 스레드에서(세션을 소유한 스레드에서) 실행돼야
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 
 import store
 from watch import CgvSession, LoginError
 
 log = logging.getLogger("cgv-watch.cgv-login")
+
+
+# 연속 실패 횟수별로 다음 캡차 로그인까지 기다리는 시간. 마지막 값이 상한이다.
+# 비밀번호가 틀렸다면 몇 번을 다시 해도 같은 답이 오고, 시도마다 워커가 ~25초
+# 묶이며 CGV에는 틀린 로그인이 쌓인다(계정 잠금 위험). 사용자가 계정을 다시
+# 저장하면 횟수가 0으로 돌아가 바로 시도한다.
+LOGIN_BACKOFF_SECONDS = (0, 5 * 60, 30 * 60, 2 * 60 * 60)
+
+
+def login_backoff_left(account: dict | None) -> float:
+    """다음 캡차 로그인까지 더 기다려야 하는 초. 0이면 지금 해도 된다."""
+    if not account or account.get("status") != "error":
+        return 0.0
+    failures = int(account.get("login_failures") or 0)
+    if failures <= 0:
+        return 0.0
+    wait = LOGIN_BACKOFF_SECONDS[min(failures, len(LOGIN_BACKOFF_SECONDS) - 1)]
+    since = account.get("updated_at")
+    if since is None:
+        return 0.0
+    elapsed = (datetime.now(since.tzinfo) - since).total_seconds()
+    return max(0.0, wait - elapsed)
 
 
 def _enter(session: CgvSession, owner_id: int) -> None:
@@ -97,6 +120,11 @@ def ensure_logged_in(owner_id: int, session: CgvSession) -> bool:
         return True
 
     # 3) 저장된 아이디·비밀번호로 재로그인 (캡차)
+    left = login_backoff_left(account)
+    if left > 0:
+        log.debug("owner %s: 최근 로그인이 실패해 %d초 뒤에 다시 시도합니다",
+                  owner_id, left)
+        return False
     password = store.cgv_password(owner_id)
     if password is None:
         store.set_cgv_account_status(owner_id, "error",
@@ -163,6 +191,11 @@ def login_now(owner_id: int, session: CgvSession) -> bool:
     account = store.cgv_account(owner_id)
     password = store.cgv_password(owner_id)
     if account is None or password is None:
+        return False
+    left = login_backoff_left(account)
+    if left > 0:
+        log.debug("owner %s: 최근 로그인이 실패해 %d초 뒤에 다시 시도합니다",
+                  owner_id, left)
         return False
     _enter(session, owner_id)
     session.clear_session_cookies()
