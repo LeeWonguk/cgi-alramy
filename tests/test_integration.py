@@ -1114,6 +1114,23 @@ class TestThrottling(unittest.TestCase):
         with self.assertRaises(watch.RateLimited):
             s.get_json("/b")
 
+    def test_each_retry_is_charged_to_the_budget(self):
+        """재시도도 요청이다 — 한 번 계상하고 세 번 보내면 회계 밖 트래픽이 된다."""
+        s = self.make_session({"/a": {"status": 500, "text": ""}})
+        with unittest.mock.patch.object(watch.time, "sleep"):
+            with self.assertRaises(RuntimeError):
+                s.get_json("/a", retries=2)
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(len(s.budget._sent), 3, "보낸 만큼 예산에서 떼야 한다")
+
+    def test_a_retry_without_budget_is_deferred(self):
+        """예산이 바닥나면 재시도를 다음 창으로 미룬다 — 넘어서 보내지 않는다."""
+        s = self.make_session({"/a": {"status": 500, "text": ""}}, limit=1)
+        with unittest.mock.patch.object(watch.time, "sleep"):
+            with self.assertRaises(watch.RateLimited):
+                s.get_json("/a", retries=2)
+        self.assertEqual(len(self.calls), 1, "예산을 넘어 재시도했다")
+
     def test_a_batch_beyond_the_budget_is_deferred_not_dropped(self):
         s = self.make_session({}, limit=3)
         out = s.get_json_many([f"/p{i}" for i in range(10)])

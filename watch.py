@@ -671,7 +671,9 @@ class CgvSession:
             except Exception as exc:  # noqa: BLE001 - playwright 예외 종류가 다양
                 last_exc = exc
             log.warning("CGV 홈 접속 실패 (%d/3): %s", attempt + 1, last_exc)
-            time.sleep(2 * (attempt + 1))
+            # 마지막 실패 뒤에는 쉬지 않는다 — 더 시도하지 않으니 기다릴 이유가 없다.
+            if attempt < 2:
+                time.sleep(2 * (attempt + 1))
 
         try:
             context.close()
@@ -1030,6 +1032,13 @@ class CgvSession:
         for attempt in range(retries + 1):
             if attempt:
                 time.sleep(2**attempt)
+                # 재시도도 요청이다 — **매번 예산에서 뗀다.** 첫 번만 떼면 한 번
+                # 계상하고 세 번 보내게 되고, 회계 밖에서 늘어난 트래픽은 429로
+                # 돌아온다. 예산이 바닥났으면 다음 창으로 미룬다(실패가 아니다).
+                if not self.budget.take(1):
+                    raise RateLimited(f"{path.split('?')[0]}: 재시도할 요청 예산이 "
+                                      f"없습니다 (분당 {self.budget.limit}건, "
+                                      f"직전 실패: {last_error})")
             self.requests += 1
             try:
                 out = self._page.evaluate(script, path)
