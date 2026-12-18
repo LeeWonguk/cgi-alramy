@@ -491,7 +491,9 @@ def try_auto_book(session, watch: dict, row: dict, parsed_seats: list[dict],
            # 결제까지 갈 감시인지. 선점 단계의 관측을 켤지가 여기서 갈린다
            # (watch_pay_requests) — 결제 바디에 실릴 가격 정보가 **선점 단계에서**
            # 조회되기 때문이다.
-           "auto_pay": bool(watch.get("auto_pay"))}
+           "auto_pay": bool(watch.get("auto_pay")),
+           # 선점이 '비회원'으로 거절되면 이 사람 세션을 되살려야 한다(hold_api).
+           "owner_id": watch.get("owner_id")}
     fn = hold_fn or hold_for(watch)
     try:
         result = fn(session, ctx)
@@ -3074,7 +3076,45 @@ def hold_body(ctx: dict, identity: dict, chosen: list[dict]) -> dict:
     }
 
 
+# CGV가 회원 토큰을 받아 주지 않을 때(만료 등) 선점 거절 문구에 들어 있는 말.
+# 401이 아니라 422로 온다: "정상적인 비회원 로그인 정보가 아닙니다.(필수값누락)"
+# — 토큰이 무효라 비회원 요청으로 읽었는데 비회원 필드(bymd·mbltNo…)가 비었다는 뜻.
+HOLD_AUTH_REJECT_MARK = "비회원"
+
+
+def hold_auth_rejected(result: dict) -> bool:
+    """선점 거절이 '로그인이 안 먹었다'는 뜻인지. 좌석이 팔린 거절과 가른다."""
+    return (not result.get("ok") and not result.get("uncertain")
+            and HOLD_AUTH_REJECT_MARK in str(result.get("error") or ""))
+
+
 def hold_api(session, ctx: dict) -> dict:
+    """API 선점 한 번 — CGV가 '비회원'으로 거절하면 세션을 되살려 한 번만 더.
+
+    **다시 보내도 두 번 잡히지 않는다.** 422 거절은 CGV가 답을 준 확정 실패라
+    아무것도 잡히지 않았다(uncertain이 아닌 것만 여기 온다). 되살리지 않고
+    그대로 두면 다음 감지 때도 같은 거절을 맞으며 좌석을 놓친다.
+    """
+    result = _hold_api_once(session, ctx)
+    owner_id = ctx.get("owner_id")
+    if owner_id is None or not hold_auth_rejected(result):
+        return result
+
+    import cgv_login
+
+    log.warning("owner %s: 선점이 '비회원'으로 거절됐습니다 — CGV 세션을 "
+                "되살려 한 번 더 시도합니다", owner_id)
+    try:
+        recovered = cgv_login.recover_session(owner_id, session)
+    except Exception as exc:  # noqa: BLE001 - 못 살리면 첫 거절을 그대로 올린다
+        log.warning("owner %s: CGV 세션을 되살리지 못했습니다: %s", owner_id, exc)
+        recovered = False
+    if not recovered:
+        return result
+    return _hold_api_once(session, ctx)
+
+
+def _hold_api_once(session, ctx: dict) -> dict:
     """UI를 몰지 않고 seatTempPrmp를 직접 불러 좌석을 선점한다.
 
     hold_block과 **같은 것을 돌려준다**({ok, seat_labels, mov_atkt_no,

@@ -523,6 +523,53 @@ def access_token_claims(raw: str) -> dict:
     return claims
 
 
+# accessToken을 '살아 있다'고 보려면 남아 있어야 하는 최소 수명(초). 수명이
+# 30분뿐이라(실측: 발급 후 정확히 1800초) 사이클 하나(5초)·선점 한 번(0.3초)을
+# 넉넉히 덮을 만큼만 남긴다. 이보다 적게 남았으면 미리 refresh한다.
+TOKEN_REFRESH_MARGIN_S = 120
+
+
+def token_seconds_left(raw: str, now: float | None = None) -> float | None:
+    """accessToken이 만료까지 몇 초 남았는지. 음수면 이미 지났다.
+
+    토큰을 못 풀거나 exp가 없으면 None — **모른다**는 뜻이지 만료됐다는 뜻이
+    아니다. 모를 때 refresh를 강제하면 CGV가 형식을 바꾼 날 사이클마다 refresh를
+    두드리게 되므로, 그 판단은 호출자에게 맡긴다.
+    """
+    import time
+
+    try:
+        exp = access_token_claims(raw).get("exp")
+    except TokenUnreadable:
+        return None
+    if not isinstance(exp, (int, float)) or exp <= 0:
+        return None
+    return float(exp) - (time.time() if now is None else now)
+
+
+def refreshed_access_token(out) -> str | None:
+    """refresh 응답({status, body})에서 새 accessToken을 꺼낸다. 실패면 None.
+
+    CGV 클라이언트와 같은 판정이다: HTTP 2xx이고 statusCode가 0이며
+    data.accessToken이 있어야 한다. 401(statusCode -1001)은 refresh_token까지
+    죽었다는 뜻이다 — 그때는 캡차 로그인밖에 없다.
+    """
+    if not isinstance(out, dict):
+        return None
+    try:
+        status = int(out.get("status") or 0)
+    except (TypeError, ValueError):
+        return None
+    body = out.get("body")
+    if not 200 <= status < 300 or not isinstance(body, dict):
+        return None
+    if str(body.get("statusCode")) != "0":
+        return None
+    data = body.get("data")
+    token = data.get("accessToken") if isinstance(data, dict) else None
+    return str(token).strip() or None if token else None
+
+
 def booking_identity(raw: str) -> dict:
     """선점 요청에 실을 신원 — {"cust_no", "cusgd_cd"}.
 
@@ -1332,6 +1379,24 @@ class CgvSession:
         return any(c["name"] == "accessToken" and c.get("value")
                    for c in self._page.context.cookies())
 
+    def token_fresh(self, margin: float = TOKEN_REFRESH_MARGIN_S) -> bool:
+        """accessToken이 있고 앞으로 margin초 넘게 살아 있는지.
+
+        **쿠키가 있다고 로그인된 게 아니다.** 만료된 accessToken도 쿠키로는 그대로
+        남는데, 좌석맵 조회는 로그인 없이도 200을 주므로 401이 나지 않는다 — 그래서
+        만료를 401로만 알아채던 예전 구조에서는 refresh가 영영 불리지 않았다. 그
+        상태로 선점을 보내면 CGV는 401이 아니라 **422 "정상적인 비회원 로그인 정보가
+        아닙니다(필수값누락)"** 로 거절한다(2026-11-13, 2026-12-17 실측).
+
+        exp를 읽지 못하면 True — 모르는 채로 refresh를 두드리지 않는다.
+        """
+        raw = next((c["value"] for c in self._page.context.cookies()
+                    if c["name"] == "accessToken"), "")
+        if not raw:
+            return False
+        left = token_seconds_left(raw)
+        return left is None or left > margin
+
     def logged_in_as(self, owner_id: int) -> bool:
         """이 세션이 **그 소유자의** 계정으로 로그인돼 있는지."""
         return self.logged_in_owner == owner_id and self.logged_in()
@@ -1359,9 +1424,16 @@ class CgvSession:
         return {name: jar[name] for name in SESSION_COOKIES if jar.get(name)}
 
     def restore_tokens(self, tokens: dict[str, str]) -> None:
-        """저장해 둔 세션 쿠키를 되살린다 — 캡차 없이 다시 로그인 상태가 된다."""
+        """저장해 둔 세션 쿠키를 되살린다 — 캡차 없이 다시 로그인 상태가 된다.
+
+        **도메인은 `.cgv.co.kr`(하위 도메인 포함)이어야 한다.** 예전엔 점 없이
+        `cgv.co.kr`로 넣었는데, 그러면 host-only 쿠키가 되어 refresh를 받는
+        `oidc.cgv.co.kr`로 refresh_token이 실려 가지 않는다. 그 결과 refresh는
+        늘 401(-1001 "Refresh 토큰이 유효하지 않습니다")이었다(2026-12-18 실측:
+        같은 토큰이 점 없는 도메인에선 401, `.cgv.co.kr`에선 200).
+        """
         cookies = [
-            {"name": name, "value": value, "domain": "cgv.co.kr", "path": "/"}
+            {"name": name, "value": value, "domain": ".cgv.co.kr", "path": "/"}
             for name, value in tokens.items() if value
         ]
         if cookies:
@@ -1400,32 +1472,68 @@ class CgvSession:
 
         refresh 토큰이 만료됐으면(401) False — 캡차를 다시 풀어 로그인해야 한다.
 
-        성공 판정은 **accessToken이 실제로 바뀌었는지**로 한다. 쿠키의 존재만
-        보면(logged_in) 만료된 토큰이 그대로 남아 있어도 True가 나와서, 되살렸다고
-        착각한 채 같은 401을 계속 맞는다.
-        """
-        def token() -> str:
-            return next((c["value"] for c in self._page.context.cookies()
-                         if c["name"] == "accessToken"), "")
+        **새 토큰은 응답 본문에 온다 — 쿠키로 오지 않는다.** CGV의 자체 JS(fetch
+        인터셉터, `_next/static/chunks/2036-*.js`)가 하는 일을 그대로 옮긴다:
 
-        access = token()
+            POST oidc…/refreshtoken  {accessToken: <쿠키를 URL 디코드한 값>}
+            → {statusCode: 0, data: {accessToken}} → 클라이언트가 쿠키에 직접 쓴다
+
+        예전 구현은 서버가 쿠키를 바꿔 주길 기다리며 '쿠키가 바뀌었는지'로 성공을
+        판정했다. 서버는 쿠키를 건드리지 않으므로 refresh는 **한 번도 성공으로
+        잡히지 않았고**(로그 전 기간 0건), 30분마다 캡차 로그인으로 떨어졌다.
+        """
+        import urllib.parse
+
+        jar = self._page.context.cookies()
+        current = next((c for c in jar if c["name"] == "accessToken"), None)
+        access = (current or {}).get("value") or ""
+        if not access:
+            return False
         try:
             out = self._page.evaluate(
                 """async ([url, body]) => {
                     const r = await fetch(url, {method: 'POST', credentials: 'include',
                         headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-                    return {status: r.status};
+                    let json = null;
+                    try { json = await r.json(); } catch (e) {}
+                    return {status: r.status, body: json};
                 }""",
-                [REFRESH_URL, {"accessToken": access}],
+                [REFRESH_URL, {"accessToken": urllib.parse.unquote(access)}],
             )
         except Exception as exc:  # noqa: BLE001 - 실패하면 재로그인으로 폴백한다
-            log.debug("refresh 호출 실패 (재로그인으로 폴백): %s", exc)
+            log.warning("refresh 호출 실패 (재로그인으로 폴백): %s", exc)
             return False
-        fresh = token()
-        ok = out["status"] == 200 and bool(fresh) and fresh != access
-        if ok:
-            log.info("CGV accessToken을 refresh로 갱신했습니다")
-        return ok
+
+        fresh = refreshed_access_token(out)
+        if not fresh:
+            body = out.get("body") if isinstance(out, dict) else None
+            body = body if isinstance(body, dict) else {}
+            # 토큰은 싣지 않는다 — 상태와 CGV가 준 사유만.
+            log.warning("CGV refresh 거절 (HTTP %s, statusCode %s): %s",
+                        out.get("status") if isinstance(out, dict) else "?",
+                        body.get("statusCode"), body.get("statusMessage") or "")
+            return False
+        if urllib.parse.unquote(fresh) == urllib.parse.unquote(access):
+            log.warning("CGV refresh가 같은 accessToken을 돌려줬습니다")
+            return False
+        # 지금 쿠키와 **같은 도메인·경로에** 쓴다 — 그래야 덮어쓰인다. 다른 자리에
+        # 쓰면 accessToken이 둘이 되어 어느 쪽이 읽힐지 모른다. 값의 인코딩도
+        # 로그인 때 받은 쿠키를 따른다(퍼센트 인코딩된 base64).
+        value = (urllib.parse.quote(urllib.parse.unquote(fresh), safe="")
+                 if "%" in access else fresh)
+        cookie = {"name": "accessToken", "value": value,
+                  "domain": current.get("domain") or ".cgv.co.kr",
+                  "path": current.get("path") or "/"}
+        for key in ("expires", "secure", "sameSite", "httpOnly"):
+            if current.get(key) not in (None, -1):
+                cookie[key] = current[key]
+        # 수명은 새 토큰을 따른다. 옛 쿠키의 만료를 물려받으면 새 토큰이 살아
+        # 있는데도 쿠키가 먼저 사라질 수 있다. CGV JS는 30일로 쓴다.
+        cookie["expires"] = time.time() + 30 * 86400
+        self._page.context.add_cookies([cookie])
+        self._space.identity_cache = None
+        log.info("CGV accessToken을 refresh로 갱신했습니다")
+        return True
 
     def login_cgv(self, user_id: str, password: str, *,
                   timeout_ms: int = 20_000) -> dict[str, str]:

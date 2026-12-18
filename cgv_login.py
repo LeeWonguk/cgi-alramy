@@ -84,6 +84,12 @@ def _detach(session: CgvSession, owner_id: int) -> None:
     session.logged_in_owner = None
 
 
+def _token_fresh(session) -> bool:
+    """accessToken이 아직 넉넉히 살아 있는지. 모르는 세션이면 살아 있다고 본다."""
+    check = getattr(session, "token_fresh", None)
+    return True if check is None else bool(check())
+
+
 def ensure_logged_in(owner_id: int, session: CgvSession) -> bool:
     """세션이 이 소유자의 CGV 계정으로 로그인된 상태가 되도록 보장한다.
 
@@ -94,7 +100,13 @@ def ensure_logged_in(owner_id: int, session: CgvSession) -> bool:
     """
     _enter(session, owner_id)
     if session.logged_in_as(owner_id):
-        return True
+        if _token_fresh(session):
+            return True
+        # 이 사람 쿠키인데 accessToken이 곧(또는 이미) 만료된다. 좌석 조회는
+        # 만료된 토큰으로도 200이라 401을 기다리면 영영 안 온다 — 선점이 422
+        # "비회원"으로 거절되고 나서야 드러난다. 그 전에 여기서 갈아 둔다.
+        log.info("owner %s: CGV accessToken이 만료(임박)돼 갱신합니다", owner_id)
+        return recover_session(owner_id, session)
     _detach(session, owner_id)
 
     account = store.cgv_account(owner_id)
@@ -106,12 +118,14 @@ def ensure_logged_in(owner_id: int, session: CgvSession) -> bool:
     tokens = store.cgv_tokens(owner_id)
     if tokens:
         session.restore_tokens(tokens)
-        if session.logged_in():
-            # 되살린 accessToken이 실제로 유효한지는 여기서 확정하지 않는다 —
-            # 확인하려면 요청을 한 번 더 써야 한다. 만료됐다면 좌석 조회가 401을
-            # 내고, 그때 recover_session()이 refresh→재로그인으로 되살린다.
+        if session.logged_in() and _token_fresh(session):
+            # 서버가 진짜로 받아 주는지는 요청을 써야 알지만, **만료 시각은 토큰
+            # 안에 있다.** 예전에는 그것도 안 보고 통과시켜, 30분마다 브라우저를
+            # 다시 띄울 때마다 DB의 죽은 토큰을 되살려 '로그인됨'으로 썼다.
             session.mark_logged_in(owner_id)
             return True
+        # 만료된 토큰이면 아래 refresh로 넘어간다 — refresh_token은 아직 살아
+        # 있을 수 있고, 그 호출이 이 (만료된) accessToken을 함께 보낸다.
 
     # 2) refresh로 accessToken 갱신 (refresh_token 쿠키가 살아 있으면 성공)
     if tokens and session.refresh_session():
@@ -130,6 +144,9 @@ def ensure_logged_in(owner_id: int, session: CgvSession) -> bool:
         store.set_cgv_account_status(owner_id, "error",
                                      error="저장된 비밀번호가 없습니다")
         return False
+    # 1)에서 되살린 만료 쿠키가 얹혀 있을 수 있다. 남겨 두면 로그인 페이지가
+    # '이미 로그인됨'으로 되돌아가 입력칸을 못 찾는다(login_now와 같은 이유).
+    session.clear_session_cookies()
     try:
         fresh = session.login_cgv(account["cgv_user_id"], password)
     except LoginError as exc:
