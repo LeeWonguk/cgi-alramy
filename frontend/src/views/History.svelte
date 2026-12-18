@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import { get } from '../lib/api.js'
   import { fmtDateTime, fmtAgo, fmtDuration, fmtDate } from '../lib/format.js'
+  import LogTail from './LogTail.svelte'
 
   let { isOwner = false } = $props()
 
@@ -27,7 +28,6 @@
   let section = $state('alerts')
   let alerts = $state([])
   let cycles = $state([])
-  let logs = $state([])
   let error = $state(null)
   let loading = $state(false)
 
@@ -37,7 +37,7 @@
     try {
       if (section === 'alerts') alerts = await get('/api/alerts?limit=50')
       else if (section === 'cycles') cycles = await get('/api/cycles?limit=50')
-      else logs = (await get('/api/logs?lines=300')).lines
+      // 로그는 LogTail이 스스로 받는다 (WebSocket으로 실시간)
     } catch (exc) {
       error = exc.message
     } finally {
@@ -62,9 +62,11 @@
           onclick={() => (section = item.id)}>{item.label}</button>
       {/each}
     </div>
-    <button class="ghost small" onclick={load} disabled={loading}>
-      {loading ? '불러오는 중…' : '새로 고침'}
-    </button>
+    {#if section !== 'logs'}
+      <button class="ghost small" onclick={load} disabled={loading}>
+        {loading ? '불러오는 중…' : '새로 고침'}
+      </button>
+    {/if}
   </div>
 
   {#if error}
@@ -154,7 +156,7 @@
       </table>
     {/if}
   {:else}
-    <pre class="logs">{logs.join('\n')}</pre>
+    <LogTail />
   {/if}
 </div>
 
@@ -188,14 +190,6 @@
     background: var(--panel-2);
     border-radius: 7px;
     padding: 8px 10px;
-  }
-  .logs {
-    background: var(--panel-2);
-    border-radius: 8px;
-    padding: 10px 12px;
-    max-height: 62vh;
-    overflow: auto;
-    line-height: 1.5;
   }
   .err-text {
     color: var(--accent);

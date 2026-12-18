@@ -30,6 +30,8 @@ if str(ROOT) not in sys.path:  # `python web/app.py`로 띄워도 동작하게
 from flask import (Flask, g, jsonify, redirect, request,  # noqa: E402
                    send_from_directory, session)
 from flask.json.provider import DefaultJSONProvider  # noqa: E402
+from itsdangerous import BadSignature  # noqa: E402
+from werkzeug.http import parse_cookie  # noqa: E402
 from werkzeug.middleware.proxy_fix import ProxyFix  # noqa: E402
 from werkzeug.security import safe_join  # noqa: E402
 
@@ -38,6 +40,7 @@ import store  # noqa: E402
 import watch  # noqa: E402
 from browser_worker import BrowserWorker  # noqa: E402
 from envfile import load_env  # noqa: E402
+from web import logstream  # noqa: E402
 from web.poller import Poller  # noqa: E402
 
 STATIC_DIR = ROOT / "web" / "static"
@@ -114,6 +117,9 @@ def create_app(start_background: bool = True) -> Flask:
         "db_lock": threading.Lock(),
         "db_next_try": 0.0,
         "start_background": start_background,
+        # 로그 WebSocket은 main()이 띄운다. 테스트·--no-ws에서는 None이다.
+        "logstream": None,
+        "http_port": DEFAULT_PORT,
     }
 
     if start_background and db_error is None:
@@ -182,6 +188,36 @@ def db_ready(app: Flask) -> str | None:
         return None
     finally:
         info["db_lock"].release()
+
+
+def authorize_log_stream(app: Flask, cookie_header: str) -> tuple[int, str] | None:
+    """로그 WebSocket 핸드셰이크의 인증. 통과면 None, 아니면 (상태, 사유).
+
+    WebSocket 서버는 Flask 밖(web/logstream.py)에서 돌아 before_request를 지나지
+    않는다. 그래서 같은 기준 — 로그인 + 승인 + 소유자(`/api/logs`와 같다) — 을
+    여기서 다시 세운다. 세션 쿠키는 Flask와 같은 직렬화기·키로 푼다. 키는 DB가
+    늦게 떠 바뀔 수 있으니(db_ready) 매번 app에서 읽는다.
+    """
+    if db_ready(app) is not None:
+        return 503, "DB에 접속할 수 없습니다"
+    serializer = app.session_interface.get_signing_serializer(app)
+    raw = parse_cookie(cookie_header).get(app.config["SESSION_COOKIE_NAME"])
+    if serializer is None or not raw:
+        return 401, "로그인이 필요합니다"
+    try:
+        data = serializer.loads(
+            raw, max_age=int(app.permanent_session_lifetime.total_seconds()))
+    except BadSignature:
+        return 401, "로그인이 필요합니다"
+    user_id = data.get("user_id") if isinstance(data, dict) else None
+    user = store.user(user_id) if user_id else None
+    if user is None:
+        return 401, "로그인이 필요합니다"
+    if user["status"] != "approved":
+        return 403, "소유자의 승인을 기다리는 중입니다"
+    if not user["is_owner"]:
+        return 403, "소유자만 할 수 있습니다"
+    return None
 
 
 # ── 헬퍼 ────────────────────────────────────────────────────────────────────
@@ -702,14 +738,24 @@ def register_api(app: Flask) -> None:
         if denied:
             return denied
         lines = int_arg("lines", 200, 2000)
+        # 실시간으로 받을 곳. 화면은 이걸 보고 WebSocket을 열고, 없거나 닿지
+        # 않으면 이 API를 폴링한다. 앞단 없이 8787에 바로 붙은 화면은 같은
+        # 주소의 /ws/로는 닿지 않으니(waitress) 포트를 바꿔 붙어야 한다 —
+        # 그 판단에 쓰라고 http_port도 함께 준다.
+        stream = parts(app)["logstream"]
+        stream_info = ({"path": logstream.WS_PATH, "port": stream.port,
+                        "http_port": parts(app)["http_port"]}
+                       if stream is not None and stream.running else None)
         if not LOG_PATH.exists():
-            return jsonify({"lines": [], "note": "아직 로그 파일이 없습니다"})
+            return jsonify({"lines": [], "note": "아직 로그 파일이 없습니다",
+                            "stream": stream_info})
         # 로그는 최대 5MB까지 커진다. 끝부분만 읽어 마지막 N줄을 낸다.
         with LOG_PATH.open("rb") as f:
             f.seek(0, os.SEEK_END)
             f.seek(max(0, f.tell() - 256 * 1024))
             tail = f.read().decode("utf-8", errors="replace")
-        return jsonify({"lines": tail.splitlines()[-lines:]})
+        return jsonify({"lines": tail.splitlines()[-lines:],
+                        "stream": stream_info})
 
     # ── 사용자 관리 (소유자 전용) ──
     @app.get("/api/users")
@@ -969,11 +1015,26 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--no-poll", action="store_true",
                         help="폴링·브라우저 없이 API만 띄웁니다 (개발용)")
+    parser.add_argument("--ws-port", type=int, default=logstream.DEFAULT_PORT,
+                        help="로그 실시간 스트림(WebSocket) 포트 (기본 8788)")
+    parser.add_argument("--no-ws", action="store_true",
+                        help="로그 WebSocket을 띄우지 않습니다 (화면은 폴링으로 동작)")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
 
     watch.setup_logging(args.verbose)
     app = create_app(start_background=not args.no_poll)
+    parts(app)["http_port"] = args.port
+
+    stream = None
+    if not args.no_ws:
+        # 같은 host에 붙인다 — 127.0.0.1이면 이것도 이 컴퓨터에서만 열린다.
+        stream = logstream.LogStream(
+            LOG_PATH, args.host, args.ws_port,
+            authorize=lambda cookie: authorize_log_stream(app, cookie),
+            public_base_url=auth.public_base_url())
+        if stream.start():
+            parts(app)["logstream"] = stream
 
     from waitress import serve
 
@@ -986,6 +1047,8 @@ def main() -> int:
         pass
     finally:
         info = parts(app)
+        if stream is not None:
+            stream.stop()
         info["poller"].stop()
         info["worker"].stop()
         store.close()

@@ -13,6 +13,8 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': 'http://127.0.0.1:8787',
+      // 로그 실시간 스트림은 waitress가 아니라 따로 뜬 WebSocket 서버(8788)다.
+      '/ws': { target: 'ws://127.0.0.1:8788', ws: true },
     },
   },
 })

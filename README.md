@@ -26,6 +26,7 @@ CGV에서 지정한 **영화 × 극장** 조합의 예매 가능 날짜를 30초
 [선택] Cloudflare Tunnel · nginx — 도메인 + HTTPS
    ▼
 Flask 서버 (waitress, 127.0.0.1:8787)          ← launchd가 상주시킴
+   ├── 로그 스트림 (WebSocket, 127.0.0.1:8788) ─ watch.log를 실시간으로 (소유자만)
    ├── 인증 게이트(before_request) ─ 로그인 + 승인 확인
    ├── 폴링 스케줄러 ─┐
    │                  ├─→ 작업 큐 ─→ 브라우저 워커 스레드 ─→ CGV 내부 API
@@ -139,6 +140,24 @@ Cloudflare Tunnel이면 포트 개방 없이 HTTPS가 붙습니다. nginx 리버
 콜백도 같이 바꾼 뒤 서버를 다시 띄우세요. 쿠키는 `PUBLIC_BASE_URL`이 https일 때
 자동으로 `Secure`가 붙습니다.
 
+**로그 실시간 보기는 `/ws/`를 8788로 넘겨야 합니다.** waitress가 WebSocket을 받지
+못해 로그 스트림은 같은 프로세스에서 8788 포트로 따로 뜹니다. 들어 있는 nginx
+설정(`nginx/conf.d/default.conf`)과 vite dev는 이미 넘기고, 8787에 바로 붙은
+화면은 알아서 8788로 붙습니다. Cloudflare Tunnel이면 ingress에 `/ws/` 경로 규칙을
+8787 규칙보다 **앞에** 두세요:
+
+```yaml
+ingress:
+  - hostname: cgv.example.com
+    path: ^/ws/
+    service: http://127.0.0.1:8788
+  - hostname: cgv.example.com
+    service: http://127.0.0.1:8787
+  - service: http_status:404
+```
+
+넘기지 않아도 망가지지는 않습니다 — 로그 화면이 5초마다 새로 고침으로 내려갑니다.
+
 ## 웹 화면
 
 | 탭 | 하는 일 |
@@ -146,7 +165,7 @@ Cloudflare Tunnel이면 포트 개방 없이 HTTPS가 붙습니다. nginx 리버
 | **대시보드** | 내 조합의 상태·열린 날짜·시간표. 뒤늦게 추가된 날짜에 `새로` 표시. 5초마다 갱신 |
 | **감시 대상** | 영화·극장·상영관 필터를 골라 추가/중지/삭제, 기준선 초기화 |
 | **상영표 조회** | 감시 등록 없이 임의 조합의 날짜·시간표를 CGV에서 바로 조회 |
-| **이력** | 내가 받은 알림(전송 성공 여부). 소유자는 확인 사이클 기록과 로그도 |
+| **이력** | 내가 받은 알림(전송 성공 여부). 소유자는 확인 사이클 기록과 로그(WebSocket으로 실시간)도 |
 | **사용자** | 소유자 전용 — 승인 대기 계정 승인·차단·삭제 |
 | **설정** | 내 설정(알림 옵션·웹훅 주소·종류). 소유자는 서버 설정(확인 간격 등)도 |
 | **헤더** | 서버 상태·다음 확인 카운트다운. `지금 확인` 버튼은 **소유자만** — 사이클이 모든 사용자의 대상을 한 번에 돌기 때문입니다 |
@@ -621,7 +640,8 @@ CGV가 심야 회차를 `25:30`처럼 24시 이상으로 적는 표기와 그대
 | DELETE | `/api/seat-watches/<id>` | 좌석 감시 삭제 |
 | GET | `/api/bookings` | 내 자동 예매(선점) 시도 이력 |
 | GET | `/api/alerts` | 내 알림 이력 (`?limit=`) |
-| GET | `/api/cycles`, `/api/logs` | **소유자 전용** — 사이클 이력, 로그 tail |
+| GET | `/api/cycles`, `/api/logs` | **소유자 전용** — 사이클 이력, 로그 tail (`stream`: 실시간 스트림 위치) |
+| WS | `/ws/logs?lines=` | **소유자 전용** — 로그 실시간 스트림 (포트 8788). 접속 직후 `snapshot`, 이후 `lines` |
 | GET/PATCH | `/api/users`, `/api/users/<id>` | **소유자 전용** — 승인·차단·삭제 |
 | POST | `/api/check-now` | **소유자 전용** — 즉시 1회 확인 (사이클은 서버 전체를 돈다) |
 | GET | `/api/settings` | 서버 설정 (PATCH는 소유자 전용) |
@@ -645,7 +665,7 @@ CGV가 심야 회차를 `25:30`처럼 24시 이상으로 적는 표기와 그대
 
 | 명령 | 설명 |
 |---|---|
-| `python3 -m web.app` | 웹 서버를 직접 띄웁니다 (`--host`, `--port`, `--no-poll`) |
+| `python3 -m web.app` | 웹 서버를 직접 띄웁니다 (`--host`, `--port`, `--ws-port`, `--no-poll`, `--no-ws`) |
 | `python3 watch.py --once` | 1회 확인 (서버와 파일 락으로 겹치지 않게 조율됩니다) |
 | `python3 watch.py --once --dry-run` | 웹훅 전송·DB 갱신 없이 감지 결과만 출력 |
 | `python3 watch.py --migrate` | `config.toml`·`state.json`을 DB로 이관 (1회용) |
@@ -660,7 +680,7 @@ CGV가 심야 회차를 `25:30`처럼 24시 이상으로 적는 표기와 그대
 
 ```bash
 python3 -m web.app -v            # API 서버 (8787)
-cd frontend && npm run dev       # vite dev (5173) — /api를 8787로 프록시
+cd frontend && npm run dev       # vite dev (5173) — /api를 8787로, /ws를 8788로 프록시
 ```
 
 vite dev(5173)로 개발할 때도 OAuth 콜백은 `PUBLIC_BASE_URL`(기본 8787)로

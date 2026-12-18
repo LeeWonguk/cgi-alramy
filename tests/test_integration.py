@@ -195,6 +195,62 @@ class TestCheckNowIsOwnerOnly(DbCase):
         self.assertEqual(resp.status_code, 401)
 
 
+class TestLogStreamIsOwnerOnly(DbCase):
+    """로그 WebSocket은 before_request를 지나지 않는다 — 같은 기준을 따로 세운다.
+
+    `/api/logs`와 똑같이 로그인 + 승인 + 소유자여야 한다. 쿠키는 Flask가 실제로
+    발급한 것을 그대로 넘긴다 (직렬화 방식이 어긋나면 여기서 드러난다).
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import web.app
+        cls.web = web.app
+        cls.app = web.app.create_app(start_background=False)
+
+    def cookie_for(self, user_id: int) -> str:
+        client = self.app.test_client()
+        with client.session_transaction() as sess:
+            sess["user_id"] = user_id
+        name = self.app.config["SESSION_COOKIE_NAME"]
+        return f"other=1; {name}={client.get_cookie(name).value}"
+
+    def authorize(self, cookie: str):
+        return self.web.authorize_log_stream(self.app, cookie)
+
+    def test_owner_is_allowed(self):
+        owner = self.make_user("owner")
+        self.assertIsNone(self.authorize(self.cookie_for(owner["id"])))
+
+    def test_approved_member_is_denied(self):
+        self.make_user("owner")
+        member = self.make_user("member")
+        store.set_user_status(member["id"], "approved")
+        self.assertEqual(self.authorize(self.cookie_for(member["id"])),
+                         (403, "소유자만 할 수 있습니다"))
+
+    def test_pending_member_is_denied(self):
+        self.make_user("owner")
+        member = self.make_user("member")              # 승인 전
+        status, _ = self.authorize(self.cookie_for(member["id"]))
+        self.assertEqual(status, 403)
+
+    def test_missing_or_forged_cookie_is_unauthorized(self):
+        owner = self.make_user("owner")
+        name = self.app.config["SESSION_COOKIE_NAME"]
+        forged = self.cookie_for(owner["id"]).rsplit(".", 1)[0] + ".AAAA"
+        for cookie in ("", "other=1", f"{name}=garbage", forged):
+            with self.subTest(cookie=cookie[:40]):
+                self.assertEqual(self.authorize(cookie)[0], 401)
+
+    def test_deleted_user_cookie_is_unauthorized(self):
+        self.make_user("owner")
+        member = self.make_user("member")
+        cookie = self.cookie_for(member["id"])
+        store.delete_user(member["id"])
+        self.assertEqual(self.authorize(cookie)[0], 401)
+
+
 class TestCgvAccountStore(DbCase):
     """CGV 자격증명 저장·상태 전이 (Phase 1).
 

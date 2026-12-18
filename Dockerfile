@@ -52,7 +52,7 @@ COPY --from=frontend /build/web/static ./web/static
 # logs/는 볼륨으로 마운트되지만, 마운트 전 컨테이너 시작 순간에도 존재해야 한다.
 RUN mkdir -p /app/logs
 
-EXPOSE 8787
+EXPOSE 8787 8788
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
 # 컨테이너 안에서 0.0.0.0 바인딩은 안전하다 — 외부로는 nginx만 노출된다.

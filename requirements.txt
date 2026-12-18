@@ -25,6 +25,10 @@ psycopg-pool==3.3.1
 # stdlib에 없어서 이 한 곳에만 검증된 라이브러리를 들인다.
 cryptography==43.0.3
 
+# 로그 실시간 스트림(web/logstream.py). waitress는 WSGI라 WebSocket 업그레이드를
+# 받지 못해, 같은 프로세스의 asyncio 스레드에서 따로 받는다.
+websockets==17.4
+
 # 테스트는 표준 라이브러리 unittest만 쓴다 (cryptography 외 추가 의존성 없음).
 #   python3 -m unittest discover -s tests -v
 # 좌석 로직 테스트는 tests/fixtures/seatdata.json(실제 배치도 응답)을 픽스처로 쓴다.

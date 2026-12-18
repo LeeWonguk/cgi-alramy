@@ -15,7 +15,7 @@
 #   docker compose logs -f app
 #   docker compose exec db psql -U postgres cgv
 #
-# 브라우저: http://localhost  (nginx 80 → app:8787)
+# 브라우저: http://localhost  (nginx 80 → app:8787, /ws/ → app:8788)
 
 services:
   db:
@@ -56,9 +56,10 @@ services:
     volumes:
       # 로그는 호스트에서 tail 하고 싶으니 바인드 마운트.
       - ./logs:/app/logs
-    # 8787은 밖으로 노출하지 않는다 — nginx만 프록시로 접근한다.
+    # 8787(API)·8788(로그 WebSocket)은 밖으로 노출하지 않는다 — nginx만 프록시로 접근한다.
     expose:
       - "8787"
+      - "8788"
     healthcheck:
       # /api/health는 로그인 없이 열려 있고 익명에게는 {"ok": ...}만 낸다.
       # DB가 죽으면 503이라 curl -f가 실패로 잡는다.
